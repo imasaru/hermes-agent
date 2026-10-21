@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import base64
 import contextlib
 import enum
@@ -71,6 +72,11 @@ LINE_PER_BUBBLE_CHARS = 5000  # LINE hard limit
 LINE_SAFE_BUBBLE_CHARS = 4500  # conservative chunking limit
 LINE_MAX_MESSAGES_PER_CALL = 5
 LINE_REPLY_TOKEN_TTL_SECONDS = 50  # below LINE's ~60s
+LINE_REPLY_TOKEN_FIFO_MAX = 10  # per chat, per-message reply tokens kept (HERMES_LINE_TOKEN_PER_MESSAGE)
+# Inbound LINE message id whose turn is running in this task context; set around handle_message so
+# the processing task (and its typing/slow-button task) inherits it. Explicit reply_to wins over it.
+_CURRENT_LINE_MESSAGE_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "line_current_message_id", default=None)
 WEBHOOK_BODY_MAX_BYTES = 1_048_576  # 1 MiB — webhooks are tiny JSON
 DEFAULT_WEBHOOK_PORT = 8646
 DEFAULT_WEBHOOK_PATH = "/line/webhook"
@@ -507,6 +513,23 @@ def _truthy_env(name: str, default: bool = False) -> bool:
     return default if v is None else v.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _short_chat_id(chat_id: str) -> str:
+    """Redacted chat id for logs: type prefix + last 6 chars."""
+    cid = str(chat_id or "")
+    return cid if len(cid) <= 8 else f"{cid[:1]}…{cid[-6:]}"
+
+
+def _messages_kind(messages: list[dict[str, Any]]) -> str:
+    kinds = sorted({str((m or {}).get("type") or "?") for m in messages or []})
+    return "+".join(kinds) or "none"
+
+
+def _log_send(via: str, chat_id: str, messages: list[dict[str, Any]], reason: str) -> None:
+    """One INFO line per successful LINE outbound call (reply / push / beeper)."""
+    logger.info("LINE send via=%s chat=%s n=%d kind=%s reason=%s",
+                via, _short_chat_id(chat_id), len(messages or []), _messages_kind(messages), reason)
+
+
 def _coerce_bool(value: Any) -> bool:
     if isinstance(value, bool):
         return value
@@ -628,7 +651,10 @@ class LineAdapter(BasePlatformAdapter):
         # Runtime state
         self._client: Optional[_LineClient] = None
         self._app = self._runner = self._site = None  # aiohttp web.Application / AppRunner / TCPSite
-        self._reply_tokens: dict[str, tuple[str, float]] = {}  # chat_id → (token, expiry)
+        # chat_id → (token, expiry) [legacy], or chat_id → FIFO [(message_id, token, expiry)] when
+        # HERMES_LINE_TOKEN_PER_MESSAGE is on (default): each turn replies with its own message's token.
+        self._reply_tokens: dict[str, Any] = {}
+        self._token_per_message = _truthy_env("HERMES_LINE_TOKEN_PER_MESSAGE", True)
         self._cache = RequestCache()
         # LINE redelivers webhooks for up to a day on non-2xx; no TTL, just a size bound.
         self._dedup = MessageDeduplicator(max_size=1000, ttl_seconds=float("inf"))
@@ -1353,7 +1379,7 @@ class LineAdapter(BasePlatformAdapter):
         else:
             logger.debug("LINE: skipping mark_read for chat %s (token=%s, client=%s)", chat_id, bool(mark_as_read_token), bool(self._client))
         if chat_id and reply_token:  # stash the reply token for outbound use
-            self._reply_tokens[chat_id] = (reply_token, time.time() + LINE_REPLY_TOKEN_TTL_SECONDS)
+            self._store_reply_token(chat_id, str(message_id or ""), reply_token)
         media_urls: list[str] = []
         media_types: list[str] = []
         if msg_type == "text":
@@ -1391,14 +1417,18 @@ class LineAdapter(BasePlatformAdapter):
                 ts_suffix = ""
             text = f"[{display_name}{ts_suffix}]\n{text}"
         self._maybe_update_session_title(source_obj, chat_type, chat_name, display_name, user_id)
-        await self.handle_message(MessageEvent(
-            text=text, message_type=_LINE_MESSAGE_TYPES.get(msg_type, MessageType.TEXT), source=source_obj,
-            raw_message=event, message_id=message_id, media_urls=media_urls, media_types=media_types,
-            metadata={
-                "is_mentioned": is_mentioned,
-                "keyword_matched": kw_match,
-                "line_group_addressed": addressed if is_group else True,
-            }))
+        _ctx_token = _CURRENT_LINE_MESSAGE_ID.set(str(message_id) if message_id else None)
+        try:
+            await self.handle_message(MessageEvent(
+                text=text, message_type=_LINE_MESSAGE_TYPES.get(msg_type, MessageType.TEXT), source=source_obj,
+                raw_message=event, message_id=message_id, media_urls=media_urls, media_types=media_types,
+                metadata={
+                    "is_mentioned": is_mentioned,
+                    "keyword_matched": kw_match,
+                    "line_group_addressed": addressed if is_group else True,
+                }))
+        finally:
+            _CURRENT_LINE_MESSAGE_ID.reset(_ctx_token)
 
     async def _handle_postback_event(self, event: dict[str, Any]) -> None:
         """User tapped the slow-LLM postback button — deliver the cached payload. READY replies (push
@@ -1423,6 +1453,7 @@ class LineAdapter(BasePlatformAdapter):
             messages = [_text_message(self.expired_text)]
             try:
                 await self._client.reply(reply_token, messages)
+                _log_send("reply", chat_id, messages, "postback_expired")
             except Exception as exc:
                 logger.debug("LINE: postback expired-notice reply failed: %s", exc)
             return
@@ -1435,6 +1466,7 @@ class LineAdapter(BasePlatformAdapter):
             messages = [_text_message(self.delivered_text if state is State.DELIVERED else self.pending_text)]
         try:
             await self._client.reply(reply_token, messages)
+            _log_send("reply", chat_id, messages, f"postback_{state.value}")
         except Exception as exc:
             if state is not State.READY:
                 if state is State.ERROR:
@@ -1443,6 +1475,7 @@ class LineAdapter(BasePlatformAdapter):
             logger.warning("LINE: postback reply failed (%s); falling back to push", exc)
             try:
                 await self._client.push(chat_id, messages)
+                _log_send("push", chat_id, messages, "postback_reply_failed")
             except Exception as exc2:
                 logger.error("LINE: postback push fallback failed: %s", exc2)
                 return
@@ -1498,12 +1531,14 @@ class LineAdapter(BasePlatformAdapter):
         # System busy-acks (interrupting / queued / steered) and progress heartbeats
         # bypass the postback cache and route directly to LINE so they reach the user
         # as visible bubbles. Source: PR #18153, #106446.
-        return await self._send_text_chunks(chat_id, content, force_push=False)
+        return await self._send_text_chunks(chat_id, content, force_push=False, reply_to=reply_to)
 
-    async def _send_text_chunks(self, chat_id: str, content: str, *, force_push: bool) -> SendResult:
+    async def _send_text_chunks(
+        self, chat_id: str, content: str, *, force_push: bool, reply_to: Optional[str] = None,
+    ) -> SendResult:
         return await self._send_messages(
             chat_id, _text_messages(content, keep_thinking=self._show_thinking_blocks),
-            force_push=force_push, text=True)
+            force_push=force_push, text=True, message_id=reply_to)
 
     def _prune_fallback_sent(self) -> None:
         cutoff = time.time() - self._fallback_echo_ttl
@@ -1592,15 +1627,74 @@ class LineAdapter(BasePlatformAdapter):
             self._record_fallback_send(chat_id, text, str(message_id) if message_id else None)
             self._note_bot_sent(chat_id)
             logger.info("LINE: delivered via Beeper fallback to Beeper chat %s (HTTP %s)", beeper_chat, status)
+            _log_send("beeper", chat_id, messages, "push_quota")
             return SendResult(success=True, message_id=str(message_id) if message_id else "beeper_fallback")
         snippet = (body or "").replace(self._beeper_fallback_token, "***")[:_BEEPER_ERROR_BODY_MAX]
         logger.warning("LINE: Beeper fallback failed: HTTP %s: %s", status, snippet)
         return None
 
-    def _consume_reply_token(self, chat_id: str) -> tuple[str, bool]:
-        """Consume a stashed reply token if present and unexpired → ``(token, used_reply)``."""
-        token, expires_at = self._reply_tokens.pop(chat_id, None) or ("", 0.0)
-        return (token, True) if token and time.time() < expires_at else ("", False)
+    def _token_entries(self, chat_id: str) -> list[tuple[str, str, float]]:
+        """Live (unexpired) per-message token entries for *chat_id*, oldest first; prunes the store.
+        A legacy ``(token, expiry)`` value counts as one entry with no message id."""
+        raw = self._reply_tokens.get(chat_id)
+        if raw is None:
+            return []
+        if isinstance(raw, tuple) and len(raw) == 2:
+            raw = [("", raw[0], raw[1])]
+        now = time.time()
+        live = [e for e in raw if e[1] and now < e[2]]
+        if live:
+            self._reply_tokens[chat_id] = live
+        else:
+            self._reply_tokens.pop(chat_id, None)
+        return live
+
+    def _store_reply_token(self, chat_id: str, message_id: str, reply_token: str) -> None:
+        expiry = time.time() + LINE_REPLY_TOKEN_TTL_SECONDS
+        if not self._token_per_message:
+            self._reply_tokens[chat_id] = (reply_token, expiry)
+            return
+        entries = [e for e in self._token_entries(chat_id) if not (message_id and e[0] == message_id)]
+        entries.append((message_id, reply_token, expiry))
+        self._reply_tokens[chat_id] = entries[-LINE_REPLY_TOKEN_FIFO_MAX:]
+
+    def _has_reply_token(self, chat_id: str, message_id: Optional[str] = None) -> bool:
+        if not self._token_per_message:
+            return chat_id in self._reply_tokens
+        entries = self._token_entries(chat_id)
+        if message_id:
+            return any(e[0] == message_id for e in entries)
+        return bool(entries)
+
+    def _consume_reply_token(
+        self, chat_id: str, message_id: Optional[str] = None, *, strict: bool = False,
+    ) -> tuple[str, bool]:
+        """Consume a stashed reply token if present and unexpired → ``(token, used_reply)``.
+
+        Per-message mode: the token of *message_id* (explicit, else the inbound message whose turn
+        runs in this context); otherwise the newest live token for the chat. ``strict`` refuses
+        that fallback when the turn's own message is known but its token is gone."""
+        if not self._token_per_message:
+            raw = self._reply_tokens.pop(chat_id, None) or ("", 0.0)
+            if isinstance(raw, list):
+                raw = (raw[-1][1], raw[-1][2]) if raw else ("", 0.0)
+            token, expires_at = raw
+            return (token, True) if token and time.time() < expires_at else ("", False)
+        mid = str(message_id) if message_id else (_CURRENT_LINE_MESSAGE_ID.get() or "")
+        entries = self._token_entries(chat_id)
+        if not entries:
+            return "", False
+        idx = next((i for i, e in enumerate(entries) if mid and e[0] == mid), None)
+        if idx is None:
+            if strict and mid:
+                return "", False
+            idx = len(entries) - 1
+        entry = entries.pop(idx)
+        if entries:
+            self._reply_tokens[chat_id] = entries
+        else:
+            self._reply_tokens.pop(chat_id, None)
+        return entry[1], True
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
         """Trigger LINE's loading-animation indicator (DM only)."""
@@ -1628,11 +1722,12 @@ class LineAdapter(BasePlatformAdapter):
             await asyncio.sleep(self.slow_response_threshold)
             # Only fire while a usable reply token remains (the agent responding
             # consumes it) and no button is already outstanding.
-            if chat_id not in self._reply_tokens or chat_id in self._pending_buttons:
+            turn_mid = _CURRENT_LINE_MESSAGE_ID.get()
+            if not self._has_reply_token(chat_id, turn_mid) or chat_id in self._pending_buttons:
                 return
             rid = self._cache.register_pending(chat_id)
             self._pending_buttons[chat_id] = rid
-            token, used = self._consume_reply_token(chat_id)
+            token, used = self._consume_reply_token(chat_id, turn_mid, strict=True)
             if not used:
                 self._pending_buttons.pop(chat_id, None)
                 return
@@ -1640,6 +1735,7 @@ class LineAdapter(BasePlatformAdapter):
             try:
                 await self._client.reply(token, [msg])
                 logger.info("LINE: sent slow-LLM postback button for chat %s (rid=%s)", chat_id, rid)
+                _log_send("reply", chat_id, [msg], "slow")
             except Exception as exc:
                 logger.warning("LINE: postback button send failed: %s", exc)
                 self._pending_buttons.pop(chat_id, None)
@@ -1784,7 +1880,8 @@ class LineAdapter(BasePlatformAdapter):
         return await self._send_messages(chat_id, [_video_message(self._serve_file(path), preview_url)])
 
     async def _send_messages(
-        self, chat_id: str, messages: list[dict[str, Any]], *, force_push: bool = False, text: bool = False
+        self, chat_id: str, messages: list[dict[str, Any]], *, force_push: bool = False, text: bool = False,
+        message_id: Optional[str] = None,
     ) -> SendResult:
         """Send built message objects, batched at 5/call: reply token first, then push. ``text``
         selects the text contract: reply success reports the token as message_id; push failure logs at error."""
@@ -1794,21 +1891,25 @@ class LineAdapter(BasePlatformAdapter):
             return SendResult(success=True, message_id=None)
         n = LINE_MAX_MESSAGES_PER_CALL
         batches = [messages[i:i + n] for i in range(0, len(messages), n)]
-        token, used_reply = self._consume_reply_token(chat_id)
+        token, used_reply = self._consume_reply_token(chat_id, message_id)
         start = 0
         sent_id: Optional[str] = None
+        push_reason = "force_push" if force_push else ("no_token" if not used_reply else "")
         if used_reply and not force_push:
             try:
                 sent_id = await self._client.reply(token, batches[0])
                 self._remember_bot_message(sent_id)
+                _log_send("reply", chat_id, batches[0], "turn")
                 if text:
                     return SendResult(success=True, message_id=sent_id or token)
                 start = 1
             except Exception as exc:
                 logger.info("LINE: reply token rejected (%s); falling back to push", exc)
+                push_reason = "reply_rejected"
         for i in range(start, len(batches)):  # push the rest (reply token is single-use)
             try:
                 pushed_id = await self._client.push(chat_id, batches[i])
+                _log_send("push", chat_id, batches[i], "overflow" if i > 0 else (push_reason or "overflow"))
                 if pushed_id:
                     sent_id = str(pushed_id)
                     self._remember_bot_message(sent_id)
@@ -1882,6 +1983,7 @@ async def _standalone_send(
         messages = messages[:LINE_MAX_MESSAGES_PER_CALL]
     try:
         sent_id = await _LineClient(token).push(chat_id, messages)
+        _log_send("push", chat_id, messages, "proactive")
         return {"success": True, "message_id": sent_id}
     except Exception as exc:
         return send_error(str(exc))
