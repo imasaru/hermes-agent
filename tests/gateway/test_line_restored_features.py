@@ -400,6 +400,32 @@ class TestBeeperQuotaFallback:
         asyncio.run(_deliver(ad, _group_event("hermes something else", user_id="Uevan", group_id="Cgroup", mid="m3")))
         ad.handle_message.assert_awaited()
 
+    def test_dm_fallback_echo_dropped_other_text_processed(self, monkeypatch, tmp_path):
+        ad = _fb_adapter(monkeypatch, tmp_path,
+                         line_fallback_chat_map={"Cgroup": "974", "Uevan": "1090"})
+        ad._beeper_post = AsyncMock(return_value=(200, "{}"))
+        res = asyncio.run(ad.send("Uevan", "Here is **your** answer"))
+        assert res.success
+        assert ad._beeper_post.await_args.args[0].endswith("/v1/chats/1090/messages")
+        # Echo arrives as a DM from Evan's own user id (LINE DM chat_id == userId).
+        asyncio.run(_deliver(ad, _dm_event("Here is your answer", user_id="Uevan")))
+        ad.handle_message.assert_not_awaited()
+        asyncio.run(_deliver(ad, _dm_event("thanks, and another question", user_id="Uevan", mid="m2")))
+        ad.handle_message.assert_awaited_once()
+        assert ad.handle_message.await_args.args[0].text.endswith("thanks, and another question")
+
+    def test_echo_of_split_long_send_dropped(self, monkeypatch, tmp_path):
+        ad = _fb_adapter(monkeypatch, tmp_path, line_fallback_chat_map={"Uevan": "1090"})
+        ad._fallback_sent["Uevan"] = [(time.time(), "first part of a long reply. second part of it")]
+        assert ad._is_fallback_echo("Uevan", "second part of it")  is False  # < 20 chars
+        assert ad._is_fallback_echo("Uevan", "first part of a long reply.")
+        assert not ad._is_fallback_echo("Cgroup", "first part of a long reply.")
+
+    def test_multi_entry_chat_map(self):
+        m = _line._parse_chat_map("Cda21=974,Ue44=1090")
+        assert m == {"Cda21": "974", "Ue44": "1090"}
+        assert _line._parse_chat_map(" Cda21 = 974 , Ue44=1090 ") == {"Cda21": "974", "Ue44": "1090"}
+
     def test_echo_guard_expires(self, monkeypatch, tmp_path):
         ad = _fb_adapter(monkeypatch, tmp_path)
         ad._fallback_sent["Cgroup"] = [(time.time() - 601, "hermes reply text")]

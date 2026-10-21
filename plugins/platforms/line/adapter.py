@@ -1497,7 +1497,11 @@ class LineAdapter(BasePlatformAdapter):
         if not chat_id or not text or chat_id not in self._fallback_sent:
             return False
         norm = _normalize_echo_text(text)
-        return bool(norm) and any(norm == sent for _, sent in self._prune_fallback_sent(chat_id))
+        if not norm:
+            return False
+        # Exact match, or a long-enough piece of it (the network may split a long send).
+        return any(norm == sent or (len(norm) >= 20 and norm in sent)
+                   for _, sent in self._prune_fallback_sent(chat_id))
 
     async def _beeper_post(self, url: str, token: str, body: dict[str, Any]) -> tuple[int, str]:
         """POST JSON to the Beeper Client API → ``(status, response text)``."""
