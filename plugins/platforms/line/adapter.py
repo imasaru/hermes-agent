@@ -32,7 +32,7 @@ import sys
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote as _urlquote
@@ -59,6 +59,10 @@ LINE_MARK_AS_READ_URL = "https://api.line.me/v2/bot/chat/markAsRead"
 LINE_CONTENT_URL_FMT = "https://api-data.line.me/v2/bot/message/{message_id}/content"
 LINE_BOT_INFO_URL = "https://api.line.me/v2/bot/info"
 LINE_GROUP_MEMBER_PROFILE_URL_FMT = "https://api.line.me/v2/bot/group/{group_id}/member/{user_id}"
+LINE_ROOM_MEMBER_PROFILE_URL_FMT = "https://api.line.me/v2/bot/room/{room_id}/member/{user_id}"
+LINE_GROUP_PROFILE_URL = "https://api.line.me/v2/bot/group/{group_id}/summary"
+LINE_ROOM_PROFILE_URL = "https://api.line.me/v2/bot/room/{room_id}/summary"
+_DEFAULT_BEEPER_FALLBACK_SCRIPT = "/root/.hermes/profiles/luman/scripts/line_fallback_send.py"
 LINE_PER_BUBBLE_CHARS = 5000  # LINE hard limit
 LINE_SAFE_BUBBLE_CHARS = 4500  # conservative chunking limit
 LINE_MAX_MESSAGES_PER_CALL = 5
@@ -93,9 +97,14 @@ _FALLBACK_PNG_PREVIEW = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4"
     "890000000d49444154789c63000100000005000100377a7ff20000000049454e"
     "44ae426082")
+def _unfence(m: re.Match) -> str:
+    """Keep fenced-code inner content and drop the fences."""
+    return m.group(1).rstrip("\n")
+
+
 # Markdown LINE can't render, applied in order (code blocks first so their content survives).
 _MD_STRIP_RULES: tuple[tuple[re.Pattern, Any], ...] = (
-    (re.compile(r"```[a-zA-Z0-9_+-]*\n?(.*?)```", re.DOTALL), lambda m: m.group(1).rstrip("\n")),
+    (re.compile(r"```[a-zA-Z0-9_+-]*\n?(.*?)```", re.DOTALL), _unfence),
     (re.compile(r"`([^`]+)`"), r"\1"),
     (re.compile(r"\[([^\]]+)\]\((https?://[^\s)]+)\)"), lambda m: f"{m.group(1)} ({m.group(2)})"),
     (re.compile(r"\*\*(.+?)\*\*"), r"\1"),
@@ -165,20 +174,26 @@ class State(enum.Enum):
 class _CacheEntry:
     state: State
     payload: Any = None
+    chat_id: str = ""
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
 
 
 class RequestCache:
     """In-memory cache for slow-LLM postback retrieval (PENDING → READY|ERROR → DELIVERED).
 
-    We keep the same model here. See #18153.
+    PENDING entries live up to ``pending_ttl_seconds`` (default 24h); READY/ERROR/DELIVERED
+    entries live ``ttl_seconds`` (default 1h). See #18153.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, ttl_seconds: int = 3600, pending_ttl_seconds: int = 86400) -> None:
         self._entries: dict[str, _CacheEntry] = {}
+        self._ttl = ttl_seconds
+        self._pending_ttl = pending_ttl_seconds
 
     def register_pending(self, chat_id: str) -> str:
         rid = str(uuid.uuid4())
-        self._entries[rid] = _CacheEntry(state=State.PENDING)
+        self._entries[rid] = _CacheEntry(state=State.PENDING, chat_id=chat_id)
         return rid
 
     def get(self, request_id: str) -> Optional[_CacheEntry]:
@@ -189,6 +204,7 @@ class RequestCache:
         if entry is not None and entry.state in allowed:
             entry.state = state
             entry.payload = entry.payload if state is State.DELIVERED else payload
+            entry.updated_at = time.time()
 
     def set_ready(self, request_id: str, payload: Any) -> None:
         self._transition(request_id, {State.PENDING}, State.READY, payload)
@@ -198,6 +214,26 @@ class RequestCache:
 
     def mark_delivered(self, request_id: str) -> None:
         self._transition(request_id, {State.READY, State.ERROR}, State.DELIVERED)
+
+    def find_pending_for_chat(self, chat_id: str) -> Optional[str]:
+        """Return the request_id of a PENDING entry for ``chat_id``, if any."""
+        for rid, entry in self._entries.items():
+            if entry.state is State.PENDING and entry.chat_id == chat_id:
+                return rid
+        return None
+
+    def prune(self) -> int:
+        """Drop expired entries. PENDING uses the longer TTL; other states use the short TTL."""
+        now = time.time()
+        removed = 0
+        for rid in list(self._entries):
+            entry = self._entries[rid]
+            ttl = self._pending_ttl if entry.state is State.PENDING else self._ttl
+            stamp = entry.created_at if entry.state is State.PENDING else entry.updated_at
+            if now - stamp > ttl:
+                del self._entries[rid]
+                removed += 1
+        return removed
 
 
 # LINE source type → (id key, normalized chat_type)
@@ -296,40 +332,83 @@ class _LineClient:
         except Exception as exc:
             logger.debug("LINE mark_as_read failed: %s", exc)
 
+    async def _get_json(self, url: str, *, timeout: float = 10.0, label: str = "profile") -> Optional[Dict[str, Any]]:
+        """GET JSON from a LINE profile endpoint. Warns with the HTTP status on failure."""
+        try:
+            async with self._session(timeout) as session:
+                async with session.get(url, headers=self._headers) as resp:
+                    if resp.status >= 400:
+                        logger.warning("LINE: %s lookup failed: HTTP %s", label, resp.status)
+                        return None
+                    data = await resp.json(content_type=None)
+                    return data if isinstance(data, dict) and data else None
+        except Exception as exc:
+            logger.debug("LINE: %s lookup error: %s", label, exc)
+            return None
+
     async def get_group_member_profile(self, group_id: str, user_id: str) -> Optional[Dict[str, Any]]:
         """Return a group member's displayName and pictureUrl, or None."""
         if not group_id or not user_id:
             return None
         url = LINE_GROUP_MEMBER_PROFILE_URL_FMT.format(group_id=group_id, user_id=user_id)
-        try:
-            async with self._session(10.0) as session:
-                async with session.get(url, headers=self._headers) as resp:
-                    if resp.status >= 400:
-                        return None
-                    data = await resp.json(content_type=None)
-                    return data if isinstance(data, dict) and data else None
-        except Exception:
-            return None
+        return await self._get_json(url, label="group member profile")
 
     async def get_user_profile(self, user_id: str) -> Optional[Dict[str, Any]]:
         """Return a user's displayName and pictureUrl (personal profile endpoint)."""
         if not user_id:
             return None
         url = f"https://api.line.me/v2/bot/profile/{user_id}"
-        try:
-            async with self._session(10.0) as session:
-                async with session.get(url, headers=self._headers) as resp:
-                    if resp.status >= 400:
-                        return None
-                    data = await resp.json(content_type=None)
-                    return data if isinstance(data, dict) and data else None
-        except Exception:
+        return await self._get_json(url, label="user profile")
+
+    async def get_room_member_profile(self, room_id: str, user_id: str) -> Optional[Dict[str, Any]]:
+        """Return a room member's displayName and pictureUrl, or None."""
+        if not room_id or not user_id:
             return None
+        url = LINE_ROOM_MEMBER_PROFILE_URL_FMT.format(room_id=room_id, user_id=user_id)
+        return await self._get_json(url, label="room member profile")
+
+    async def get_group_profile(self, group_id: str) -> Optional[Dict[str, Any]]:
+        """Return a group's summary (groupName / pictureUrl), or None."""
+        if not group_id:
+            return None
+        url = LINE_GROUP_PROFILE_URL.format(group_id=group_id)
+        return await self._get_json(url, label="group profile")
+
+    async def get_room_profile(self, room_id: str) -> Optional[Dict[str, Any]]:
+        """Return a room's summary, or None. LINE rooms often have no name."""
+        if not room_id:
+            return None
+        url = LINE_ROOM_PROFILE_URL.format(room_id=room_id)
+        return await self._get_json(url, label="room profile")
 
 
 def _text_message(text: str) -> dict[str, Any]:
     """Build a LINE text message object, capped to per-bubble max."""
     return {"type": "text", "text": text if len(text) <= LINE_PER_BUBBLE_CHARS else text[: LINE_PER_BUBBLE_CHARS - 1] + "…"}
+
+
+def _image_message(original_url: str, preview_url: Optional[str] = None) -> dict[str, Any]:
+    return {
+        "type": "image",
+        "originalContentUrl": original_url,
+        "previewImageUrl": preview_url or original_url,
+    }
+
+
+def _audio_message(url: str, duration_ms: int = 1000) -> dict[str, Any]:
+    return {
+        "type": "audio",
+        "originalContentUrl": url,
+        "duration": int(duration_ms),
+    }
+
+
+def _video_message(url: str, preview_url: str) -> dict[str, Any]:
+    return {
+        "type": "video",
+        "originalContentUrl": url,
+        "previewImageUrl": preview_url,
+    }
 
 
 def _strip_think_blocks(content: str) -> str:
@@ -348,9 +427,16 @@ def _strip_think_blocks(content: str) -> str:
         return content
 
 
-def _text_messages(content: str) -> list[dict[str, Any]]:
-    """Think-strip, markdown-strip, chunk and cap ``content`` into ≤5 LINE text messages."""
-    chunks = split_for_line(strip_markdown_preserving_urls(_strip_think_blocks(content)))
+def _text_messages(content: str, *, keep_thinking: bool = False) -> list[dict[str, Any]]:
+    """Think-strip (unless ``keep_thinking``), markdown-strip, chunk and cap into ≤5 LINE texts.
+
+    ``[SILENT]`` after cleanup yields an empty list so the caller drops the send.
+    """
+    visible = content if keep_thinking else _strip_think_blocks(content)
+    stripped = strip_markdown_preserving_urls(visible)
+    if not stripped or stripped.strip() == "[SILENT]":
+        return []
+    chunks = split_for_line(stripped)
     return [_text_message(c) for c in chunks][:LINE_MAX_MESSAGES_PER_CALL]
 
 
@@ -512,11 +598,18 @@ class LineAdapter(BasePlatformAdapter):
         self._last_bot_message_id: Optional[str] = None
         self._display_names: Dict[str, str] = {}  # userId → displayName
         self._names_bridged: Set[str] = set()  # one-time bridge for first friendly name
+        self._chat_names: Dict[str, str] = {}  # chat_id → group/room name
         self._bot_last_sent: Dict[str, float] = {}  # chat_id → last bot send timestamp (reply-to-bot fallback)
         self._last_group_chat_id: Optional[str] = None  # most recent group chat for continuation tracking
         continuation = env_or("LINE_GROUP_CONTINUATION_SECONDS", "group_continuation_seconds", "3600")
         self._group_continuation_seconds = _coerce(float, continuation, 3600.0)
+        self._soft_gate = _truthy_env("LINE_SOFT_GATE", bool(extra.get("soft_gate", False)))
+        self._show_thinking_blocks = _truthy_env(
+            "LINE_SHOW_THINKING_BLOCKS", bool(extra.get("show_thinking_blocks", False)))
+        self._beeper_fallback_script_path = str(
+            env_or("HERMES_LINE_FALLBACK_SCRIPT", "fallback_beeper_script", _DEFAULT_BEEPER_FALLBACK_SCRIPT) or "")
         self._mention_patterns = self._compile_mention_patterns()
+        self._load_line_contacts()
 
         # Timezone for message timestamps (default: Asia/Tokyo / JST).
         # Accepts IANA tz names (e.g. "America/New_York", "Europe/London")
@@ -636,7 +729,8 @@ class LineAdapter(BasePlatformAdapter):
                 logger.debug("LINE: group reply-to-bot detected via quotedMessage.sender.userId=%s", quoted_sender_id)
                 return True
         # Layer 5: bot-sent timestamp (reply shortly after bot spoke)
-        chat_id = event.get("source", {}).get("groupId", "")
+        source = event.get("source") or {}
+        chat_id = source.get("groupId") or source.get("roomId") or ""
         if chat_id and self._bot_recently_sent(chat_id):
             logger.debug("LINE: group reply-to-bot detected via bot-sent timestamp in %s", chat_id)
             return True
@@ -683,43 +777,255 @@ class LineAdapter(BasePlatformAdapter):
             return f"{display}|{user_id}"
         return display if has_friendly else user_id
 
-    async def _ensure_display_name(self, user_id: str, chat_id: Optional[str] = None) -> None:
-        """Background fetch display name and cache it."""
-        if user_id in self._display_names:
-            return
-        if self._client:
+    def _format_line_timestamp(self, timestamp: Optional[int]) -> str:
+        """Format a LINE event timestamp (ms since epoch) in the configured timezone."""
+        if timestamp and self._tz:
             try:
-                if chat_id and chat_id.startswith("C"):
-                    profile = await self._client.get_group_member_profile(chat_id, user_id)
-                else:
-                    profile = await self._client.get_user_profile(user_id)
-                if profile and profile.get("displayName"):
-                    self._display_names[user_id] = profile["displayName"]
+                _dt = datetime.fromtimestamp(timestamp / 1000, tz=self._tz)
+                return _dt.strftime("%Y-%m-%d %H:%M:%S %Z")
             except Exception:
                 pass
+        return ""
+
+    async def _fetch_display_name(self, user_id: str, chat_id: Optional[str] = None) -> None:
+        """Populate ``_display_names[user_id]`` from group/room member profile, then personal."""
+        if not user_id or user_id in self._display_names or not self._client:
+            return
+        profile = None
+        try:
+            if chat_id and chat_id.startswith("C"):
+                profile = await self._client.get_group_member_profile(chat_id, user_id)
+            elif chat_id and chat_id.startswith("R"):
+                profile = await self._client.get_room_member_profile(chat_id, user_id)
+        except Exception:
+            profile = None
+        if not (isinstance(profile, dict) and profile.get("displayName")):
+            try:
+                profile = await self._client.get_user_profile(user_id)
+            except Exception:
+                profile = None
+        if isinstance(profile, dict) and profile.get("displayName"):
+            self._display_names[user_id] = str(profile["displayName"])
+            self._save_line_contacts()
+
+    async def _ensure_display_name(self, user_id: str, chat_id: Optional[str] = None) -> None:
+        """Background fetch display name and cache it (and persist to the contacts file)."""
+        await self._fetch_display_name(user_id, chat_id)
 
     async def _resolve_display_name_now(self, user_id: str, chat_id: Optional[str] = None) -> None:
         """Await a short profile fetch if name is not yet cached. For current-message attribution."""
-        if user_id in self._display_names:
-            return  # already cached, no need to block
-        if self._client:
+        await self._fetch_display_name(user_id, chat_id)
+
+    def _schedule_display_name(self, user_id: str, chat_id: Optional[str] = None) -> None:
+        """Fire-and-forget profile lookup used for staged names on the dispatch path."""
+        if user_id and user_id not in self._display_names and self._client:
             try:
-                if chat_id and chat_id.startswith("C"):
-                    profile = await self._client.get_group_member_profile(chat_id, user_id)
-                else:
-                    profile = await self._client.get_user_profile(user_id)
-                if profile and profile.get("displayName"):
-                    self._display_names[user_id] = profile["displayName"]
+                asyncio.create_task(self._ensure_display_name(user_id, chat_id))
+            except RuntimeError:
+                pass
+
+    def _chat_profile_name(self, profile: Optional[Dict[str, Any]]) -> str:
+        if not isinstance(profile, dict):
+            return ""
+        for key in ("name", "groupName", "displayName", "roomName"):
+            value = profile.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return ""
+
+    async def _resolve_chat_name(self, chat_id: str, chat_type: str) -> str:
+        """Resolve the human-readable group/room name from LINE API (cached + persisted)."""
+        if not chat_id:
+            return ""
+        if chat_id in self._chat_names:
+            return self._chat_names[chat_id]
+        if chat_type == "dm":
+            return ""
+        if not self._client:
+            return chat_id
+        try:
+            if chat_type == "group":
+                profile = await self._client.get_group_profile(chat_id)
+            elif chat_type == "room":
+                profile = await self._client.get_room_profile(chat_id)
+            else:
+                return chat_id
+            name = self._chat_profile_name(profile)
+            if name:
+                self._chat_names[chat_id] = name
+                self._save_line_contacts()
+                return name
+        except Exception as exc:
+            logger.debug("LINE: failed to resolve chat name for %s: %s", chat_id, exc)
+        self._chat_names[chat_id] = chat_id  # in-memory only; do not persist the raw id as a name
+        return chat_id
+
+    def _get_line_contacts_path(self) -> Path:
+        """Path for the persisted LINE name cache.
+
+        Configurable via extra keys ``line_contacts_file``, ``line_contacts_cache``,
+        ``contacts_file``, or ``contacts_cache``. Default: ``<hermes_home>/cache/line_contacts.json``.
+        """
+        extra = getattr(getattr(self, "config", None), "extra", None) or {}
+        configured = (
+            extra.get("line_contacts_file")
+            or extra.get("line_contacts_cache")
+            or extra.get("contacts_file")
+            or extra.get("contacts_cache")
+        )
+        if configured:
+            p = Path(str(configured))
+            if not p.is_absolute():
+                try:
+                    from hermes_constants import get_hermes_home
+                    p = Path(get_hermes_home()) / p
+                except Exception:
+                    p = Path.home() / ".hermes" / p
+            return p
+        try:
+            from hermes_constants import get_hermes_home
+            base = Path(get_hermes_home())
+        except Exception:
+            base = Path.home() / ".hermes"
+        return base / "cache" / "line_contacts.json"
+
+    def _load_line_contacts(self) -> None:
+        """Load persisted display_names and chat_names. Failures are non-fatal."""
+        path = self._get_line_contacts_path()
+        try:
+            if not path.exists():
+                return
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return
+            dn = data.get("display_names") or {}
+            cn = data.get("chat_names") or {}
+            if isinstance(dn, dict):
+                for k, v in dn.items():
+                    self._display_names[str(k)] = str(v)
+            if isinstance(cn, dict):
+                for k, v in cn.items():
+                    self._chat_names[str(k)] = str(v)
+            logger.debug(
+                "LINE: loaded %d display names + %d chat names from %s",
+                len(self._display_names), len(self._chat_names), path)
+        except Exception as exc:
+            logger.debug("LINE: failed to load contacts cache %s: %s", path, exc)
+
+    def _save_line_contacts(self) -> None:
+        """Persist name caches (atomic write, merge-on-disk so we never lose older entries)."""
+        if not self._display_names and not self._chat_names:
+            return
+        path = self._get_line_contacts_path()
+        try:
+            existing: dict[str, Any] = {}
+            if path.exists():
+                try:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        existing = loaded
+                except Exception:
+                    existing = {}
+            merged_dn = {**(existing.get("display_names") or {}), **self._display_names}
+            merged_cn = {**(existing.get("chat_names") or {}), **self._chat_names}
+            if not merged_dn and not merged_cn:
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            from utils import atomic_json_write
+            atomic_json_write(path, {
+                "version": 1,
+                "display_names": merged_dn,
+                "chat_names": merged_cn,
+            })
+        except Exception as exc:
+            logger.debug("LINE: failed to save contacts cache: %s", exc)
+
+    def _walk_qid(self, msg: Dict[str, Any], depth: int = 2) -> Optional[str]:
+        """Alias for ``_walk_quoted_message_id`` (old helper name)."""
+        return self._walk_quoted_message_id(msg, depth)
+
+    @staticmethod
+    def _looks_like_line_id(value: str) -> bool:
+        return bool(value) and value[:1] in "UCRG"
+
+    def _maybe_update_session_title(
+        self,
+        source_obj: Any,
+        chat_type: str,
+        chat_name: str,
+        display_name: str,
+        user_id: str,
+    ) -> None:
+        """Seed / migrate the session title from the group name or DM display name."""
+        store = getattr(self, "_session_store", None)
+        if not store or not hasattr(store, "get_or_create_session"):
+            return
+        try:
+            session_entry = store.get_or_create_session(source_obj)
+        except Exception:
+            return
+        current_title = getattr(session_entry, "display_name", None) or ""
+        new_title = ""
+        if chat_type in ("group", "room") and chat_name:
+            new_title = chat_name
+        elif chat_type == "dm":
+            if display_name and display_name != user_id:
+                new_title = f"{display_name} ({user_id})"
+            elif user_id:
+                new_title = user_id
+        if not new_title:
+            return
+        migrate = self._looks_like_line_id(current_title) and not self._looks_like_line_id(new_title)
+        if migrate or not current_title:
+            try:
+                session_entry.display_name = new_title
             except Exception:
                 pass
-        # Fallback to personal endpoint if still not cached
-        if user_id not in self._display_names and self._client:
-            try:
-                profile = await self._client.get_user_profile(user_id)
-                if profile and profile.get("displayName"):
-                    self._display_names[user_id] = profile["displayName"]
-            except Exception:
-                pass
+            save = getattr(store, "_save_entry", None)
+            session_key = getattr(session_entry, "session_key", None)
+            if callable(save) and session_key:
+                try:
+                    save(session_key, lock_held=False)
+                except TypeError:
+                    try:
+                        save(session_key)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+            if migrate:
+                logger.info(
+                    "LINE: migrated session title for %s from %r to %r",
+                    session_key or getattr(session_entry, "session_id", ""),
+                    current_title, new_title)
+        self._set_db_session_title(
+            store, getattr(session_entry, "session_id", ""), new_title, overwrite=migrate)
+
+    def _set_db_session_title(self, store: Any, session_id: str, title: str, *, overwrite: bool) -> None:
+        if not session_id or not title:
+            return
+        db = getattr(store, "_db", None)
+        if db is None:
+            return
+        try:
+            if overwrite:
+                setter = getattr(db, "set_session_title", None)
+                if callable(setter):
+                    setter(session_id, title)
+                    return
+            auto = getattr(db, "set_auto_title", None)
+            if callable(auto):
+                try:
+                    auto(session_id, title, source="derived")
+                    return
+                except TypeError:
+                    auto(session_id, title)
+                    return
+            legacy = getattr(db, "set_auto_title_if_empty", None)
+            if callable(legacy):
+                legacy(session_id, title)
+        except Exception as exc:
+            logger.debug("LINE: failed to set session title: %s", exc)
 
     def _observe_group_message(
         self, chat_id: str, user_id: str, display_name: str, text: str,
@@ -763,7 +1069,7 @@ class LineAdapter(BasePlatformAdapter):
                 chat_type="group",
                 user_id=user_id,
                 user_name=bridged_name,
-                chat_name=chat_id,
+                chat_name=self._chat_names.get(chat_id, chat_id),
             )
             entry: dict = {
                 "role": "user",
@@ -803,6 +1109,8 @@ class LineAdapter(BasePlatformAdapter):
         except ImportError:
             return self._fail("missing_dep", "aiohttp is required for the LINE adapter — install with `pip install aiohttp`")
         self._app = web.Application(client_max_size=WEBHOOK_BODY_MAX_BYTES)
+        # LINE Developers Console "Verify" sends GET with a challenge query param.
+        self._app.router.add_get(self.webhook_path, self._handle_webhook_verification)
         self._app.router.add_post(self.webhook_path, self._handle_webhook)
         self._app.router.add_get(f"{self.webhook_path}/health", self._handle_health)  # tunnel/proxy probe
         self._app.router.add_get(f"{DEFAULT_MEDIA_PATH_PREFIX}/{{token}}/{{filename}}", self._handle_media)
@@ -846,11 +1154,24 @@ class LineAdapter(BasePlatformAdapter):
         self._media_temp_paths.clear()
         self._media_tokens.clear()
         with contextlib.suppress(Exception):
+            self._save_line_contacts()
+        with contextlib.suppress(Exception):
             self._release_platform_lock()
 
     async def _handle_health(self, request) -> Any:
         from aiohttp import web
         return web.json_response({"status": "ok", "platform": "line"})
+
+    async def _handle_webhook_verification(self, request) -> Any:
+        """LINE Developers Console webhook URL verification (GET + challenge token).
+
+        Respond HTTP 200 with ``{"challenge": "<token>", "statusCode": 1}``.
+        """
+        from aiohttp import web
+        challenge = request.query.get("challenge")
+        if challenge:
+            return web.json_response({"challenge": challenge, "statusCode": 1})
+        return web.Response(status=200, text="ok")
 
     async def _handle_webhook(self, request) -> Any:
         from aiohttp import web
@@ -861,14 +1182,22 @@ class LineAdapter(BasePlatformAdapter):
             return web.Response(status=400, text="bad request")
         if len(body) > WEBHOOK_BODY_MAX_BYTES:
             return web.Response(status=413, text="payload too large")
-        if not verify_line_signature(body, request.headers.get("X-Line-Signature", ""), self.channel_secret):
-            return web.Response(status=401, text="invalid signature")
         try:
             payload = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             return web.Response(status=400, text="bad json")
+        # Console may POST {"challenge": "..."} with no signature — accept before HMAC.
+        challenge = payload.get("challenge") if isinstance(payload, dict) else None
+        if challenge:
+            logger.info("LINE: webhook verification challenge accepted")
+            return web.json_response({"challenge": challenge, "statusCode": 1})
+        if not verify_line_signature(body, request.headers.get("X-Line-Signature", ""), self.channel_secret):
+            return web.Response(status=401, text="invalid signature")
+        destination = payload.get("destination") if isinstance(payload, dict) else None
         for event in payload.get("events", []) or []:
             try:
+                if destination and isinstance(event, dict) and "destination" not in event:
+                    event["destination"] = destination
                 await self._dispatch_event(event)
             except Exception:
                 logger.exception("LINE: dispatch_event failed")
@@ -903,22 +1232,29 @@ class LineAdapter(BasePlatformAdapter):
         source = event.get("source") or {}
         chat_id, chat_type = _resolve_chat(source)
         user_id = source.get("userId", "") or chat_id
+        # If get_bot_user_id failed at startup, the webhook's destination is this bot.
+        if not self._bot_user_id:
+            dest = event.get("destination")
+            if dest:
+                self._bot_user_id = str(dest).strip()
+                logger.debug("LINE: populated _bot_user_id from webhook destination")
         # Track the most recent group chat for continuation_only mode
         if chat_type == "group":
             self._last_group_chat_id = chat_id
+        addressed = True
         # Groups stay quiet unless the bot is mentioned, a wake word matches,
-        # the message quotes the bot, or the chat is inside the continuation window.
+        # the message quotes the bot, the chat is inside the continuation window,
+        # or LINE_SOFT_GATE is on (always dispatch, LLM decides).
         if chat_type == "group":
             if self._is_addressed(event):
                 logger.info("LINE: group message addressed in %s from %s", chat_id, user_id)
                 self._mark_chat_addressed(chat_id)
-                # Resolve display name now for immediate attribution
-                if self._client:
-                    await self._resolve_display_name_now(user_id, chat_id)
-                # Fire-and-forget for future messages
-                if self._client:
-                    asyncio.create_task(self._ensure_display_name(user_id, chat_id))
-            elif not self._is_in_continuation_window(chat_id):
+                addressed = True
+            elif self._soft_gate:
+                addressed = False
+            elif self._is_in_continuation_window(chat_id):
+                addressed = True
+            else:
                 # Observe non-addressed group messages for full conversation context.
                 # Append to transcript with attribution; do NOT mark read (unread dot
                 # stays as a "will Luman respond?" signal).
@@ -960,17 +1296,32 @@ class LineAdapter(BasePlatformAdapter):
             text = f"[unsupported message type: {msg_type}]"
         if chat_type == "dm" and self._client:  # best-effort typing indicator (DM only)
             asyncio.create_task(self._client.loading(chat_id))
+        # Staged display names (a0c3fd2653): first dispatch uses the raw ID while a
+        # background lookup runs; the next message after resolution is Name|ID, then Name.
+        # Observed (non-addressed) groups above still await _resolve_display_name_now.
+        self._schedule_display_name(user_id, chat_id)
+        display_name = self._get_bridged_display_name(user_id)
+        chat_name = await self._resolve_chat_name(chat_id, chat_type)
         source_obj = self.build_source(
-            chat_id=chat_id, chat_type=chat_type, user_id=user_id, user_name=user_id, chat_name=chat_id,
+            chat_id=chat_id, chat_type=chat_type, user_id=user_id,
+            user_name=display_name, chat_name=chat_name or chat_id,
             message_id=message_id)
         is_group = chat_type == "group"
+        is_mentioned = self._message_mentions_bot(msg, text) if is_group else True
+        kw_match = self._message_matches_mention_patterns(text) if is_group else False
+        if display_name:
+            ts_suffix = f" | {self._format_line_timestamp(event.get('timestamp'))}"
+            if ts_suffix == " | ":
+                ts_suffix = ""
+            text = f"[{display_name}{ts_suffix}]\n{text}"
+        self._maybe_update_session_title(source_obj, chat_type, chat_name, display_name, user_id)
         await self.handle_message(MessageEvent(
             text=text, message_type=_LINE_MESSAGE_TYPES.get(msg_type, MessageType.TEXT), source=source_obj,
             raw_message=event, message_id=message_id, media_urls=media_urls, media_types=media_types,
             metadata={
-                "is_mentioned": self._message_mentions_bot(msg, text) if is_group else True,
-                "keyword_matched": self._message_matches_mention_patterns(text) if is_group else False,
-                "line_group_addressed": True,
+                "is_mentioned": is_mentioned,
+                "keyword_matched": kw_match,
+                "line_group_addressed": addressed if is_group else True,
             }))
 
     async def _handle_postback_event(self, event: dict[str, Any]) -> None:
@@ -1001,7 +1352,7 @@ class LineAdapter(BasePlatformAdapter):
             return
         state = entry.state
         if state is State.READY:
-            messages = _text_messages(str(entry.payload or ""))
+            messages = _text_messages(str(entry.payload or ""), keep_thinking=self._show_thinking_blocks)
         elif state is State.ERROR:
             messages = [_text_message(str(entry.payload or self.interrupted_text))]
         else:
@@ -1059,7 +1410,10 @@ class LineAdapter(BasePlatformAdapter):
         if pending_rid and not _is_interim_send(content, metadata):
             entry = self._cache.get(pending_rid)
             if entry is not None and entry.state is State.PENDING:
-                self._cache.set_ready(pending_rid, _strip_think_blocks(content))
+                payload = content if self._show_thinking_blocks else _strip_think_blocks(content)
+                if not payload or str(payload).strip() == "[SILENT]":
+                    return SendResult(success=True, message_id=pending_rid)
+                self._cache.set_ready(pending_rid, payload)
                 return SendResult(success=True, message_id=pending_rid)
             # Stale mapping: the entry is READY/DELIVERED/ERROR or gone entirely —
             # absorbing this send would silently swallow the answer behind a dead
@@ -1071,7 +1425,31 @@ class LineAdapter(BasePlatformAdapter):
         return await self._send_text_chunks(chat_id, content, force_push=False)
 
     async def _send_text_chunks(self, chat_id: str, content: str, *, force_push: bool) -> SendResult:
-        return await self._send_messages(chat_id, _text_messages(content), force_push=force_push, text=True)
+        return await self._send_messages(
+            chat_id, _text_messages(content, keep_thinking=self._show_thinking_blocks),
+            force_push=force_push, text=True)
+
+    def _try_beeper_fallback(self, chat_id: str, messages: list[dict[str, Any]], exc: BaseException) -> Optional[SendResult]:
+        """On monthly-quota / 429, retry delivery via the Beeper fallback script."""
+        err = str(exc)
+        if "monthly" not in err.lower() and "429" not in err:
+            return None
+        import subprocess
+        fallback_env = os.environ.copy()
+        fallback_env["HERMES_LINE_FALLBACK_BEEPER"] = "on"
+        script = self._beeper_fallback_script_path or _DEFAULT_BEEPER_FALLBACK_SCRIPT
+        try:
+            result = subprocess.run(
+                ["python3", script, chat_id, str(messages)],
+                env=fallback_env, capture_output=True, text=True, timeout=30,
+            )
+            if result.returncode == 0:
+                logger.info("LINE: fallback to Beeper MCP succeeded")
+                return SendResult(success=True, message_id="beeper_fallback")
+            logger.warning("LINE: Beeper fallback failed: %s", result.stderr)
+        except Exception as fallback_exc:
+            logger.warning("LINE: Beeper fallback exception: %s", fallback_exc)
+        return None
 
     def _consume_reply_token(self, chat_id: str) -> tuple[str, bool]:
         """Consume a stashed reply token if present and unexpired → ``(token, used_reply)``."""
@@ -1085,8 +1463,10 @@ class LineAdapter(BasePlatformAdapter):
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         """Best-effort chat info inferred from the ID prefix (U=user, C=group, R=room)."""
-        chat_type = {"U": "dm", "C": "group", "R": "channel"}.get((chat_id or "")[:1], "dm")
-        return {"name": chat_id or "", "type": chat_type}
+        prefix = (chat_id or "")[:1]
+        chat_type = {"U": "dm", "C": "group", "R": "channel"}.get(prefix, "dm")
+        name = self._chat_names.get(chat_id) or self._display_names.get(chat_id) or chat_id or ""
+        return {"name": name, "type": chat_type}
 
     def format_message(self, content: str) -> str:
         """Strip Markdown that LINE can't render. URLs are preserved."""
@@ -1223,7 +1603,7 @@ class LineAdapter(BasePlatformAdapter):
         url = self._serve_file(path)
         if not url.lower().startswith("https://"):
             return SendResult(success=False, error=f"LINE image URL must be HTTPS: {url}")
-        msgs: list[dict[str, Any]] = [{"type": "image", "originalContentUrl": url, "previewImageUrl": url}]
+        msgs: list[dict[str, Any]] = [_image_message(url)]
         return await self._send_messages(chat_id, msgs + ([_text_message(caption)] if caption else []))
 
     async def send_voice(
@@ -1233,8 +1613,7 @@ class LineAdapter(BasePlatformAdapter):
         path, err = self._check_media_file("audio", audio_path)
         if err:
             return err
-        msg = {"type": "audio", "originalContentUrl": self._serve_file(path), "duration": int(duration_ms)}
-        return await self._send_messages(chat_id, [msg])
+        return await self._send_messages(chat_id, [_audio_message(self._serve_file(path), duration_ms)])
 
     async def send_video(
         self, chat_id: str, video_path: str, preview_path: Optional[str] = None,
@@ -1256,8 +1635,7 @@ class LineAdapter(BasePlatformAdapter):
             except Exception:
                 _unlink_quietly(tmp.name)
                 raise
-        msg = {"type": "video", "originalContentUrl": self._serve_file(path), "previewImageUrl": preview_url}
-        return await self._send_messages(chat_id, [msg])
+        return await self._send_messages(chat_id, [_video_message(self._serve_file(path), preview_url)])
 
     async def _send_messages(
         self, chat_id: str, messages: list[dict[str, Any]], *, force_push: bool = False, text: bool = False
@@ -1291,8 +1669,12 @@ class LineAdapter(BasePlatformAdapter):
             except Exception as exc:
                 if i > 0:
                     logger.warning("LINE: push for follow-up batch failed: %s", exc)
-                elif text:
+                    return SendResult(success=False, error=str(exc))
+                if text:
                     logger.error("LINE: push send failed: %s", exc)
+                fallback = self._try_beeper_fallback(chat_id, messages, exc)
+                if fallback is not None:
+                    return fallback
                 return SendResult(success=False, error=str(exc))
         # Record bot send time for reply-to-bot timestamp detection (layer 5)
         self._note_bot_sent(chat_id)
@@ -1345,7 +1727,9 @@ async def _standalone_send(
     token = _credentials(pconfig)[0]
     if not token or not chat_id:
         return send_error("LINE standalone send: missing token or chat_id")
-    messages = _text_messages(message or "") or [_text_message("")]
+    messages = _text_messages(message or "")
+    if not messages:
+        return {"success": True, "message_id": None}
     if media_files:  # tell the recipient media was generated but not delivered
         messages.append(_text_message(
             t("platform.line.standalone.attachments_not_deliverable", count=str(len(media_files)))))

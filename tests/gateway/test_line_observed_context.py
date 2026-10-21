@@ -25,11 +25,15 @@ class _FakeStore:
 
 
 def _adapter(monkeypatch):
-    for var in ("LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECRET", "LINE_MENTION_KEYWORDS", "LINE_GROUP_KEYWORD"):
+    for var in ("LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECRET", "LINE_MENTION_KEYWORDS",
+                "LINE_GROUP_KEYWORD", "LINE_SOFT_GATE", "LINE_SHOW_THINKING_BLOCKS"):
         monkeypatch.delenv(var, raising=False)
     from gateway.config import PlatformConfig
+    import tempfile
+    from pathlib import Path
     ad = LineAdapter(PlatformConfig(enabled=True, extra={
-        "channel_access_token": "tok", "channel_secret": "sec", "mention_keywords": ["hermes"]}))
+        "channel_access_token": "tok", "channel_secret": "sec", "mention_keywords": ["hermes"],
+        "contacts_file": str(Path(tempfile.mkdtemp()) / "line_contacts.json")}))
     ad._client = None  # no network: skip display-name lookups
     ad.handle_message = AsyncMock()
     store = _FakeStore()

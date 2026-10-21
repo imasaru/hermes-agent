@@ -548,8 +548,15 @@ class TestLineGroupSessions:
         monkeypatch.delenv("LINE_CHANNEL_SECRET", raising=False)
         monkeypatch.delenv("LINE_MENTION_KEYWORDS", raising=False)
         monkeypatch.delenv("LINE_GROUP_KEYWORD", raising=False)
+        monkeypatch.delenv("LINE_SOFT_GATE", raising=False)
+        monkeypatch.delenv("LINE_SHOW_THINKING_BLOCKS", raising=False)
         from gateway.config import PlatformConfig
-        base = {"channel_access_token": "tok", "channel_secret": "sec", "mention_keywords": ["hermes"]}
+        import tempfile
+        from pathlib import Path
+        base = {
+            "channel_access_token": "tok", "channel_secret": "sec", "mention_keywords": ["hermes"],
+            "contacts_file": str(Path(tempfile.mkdtemp()) / "line_contacts.json"),
+        }
         base.update(extra)
         ad = LineAdapter(PlatformConfig(enabled=True, extra=base))
         ad._client = MagicMock()

@@ -7,14 +7,14 @@ on the observable result -- the display name the agent sees in the event/transcr
 and how many times the mocked LINE API boundary was hit. "X was called N times" is a
 secondary diagnostic here, never the main check.
 
-The adapter dispatches the current message with ``user_name=user_id`` (adapter.py:964),
-so for DMs and addressed groups the cached name reaches the agent only through the
-observed-group transcript path. That path is where the cache is observable end to end,
-so the outcome assertions live there; the API-hit counts verify the caching contract.
+Addressed DMs/groups use staged names: first dispatch is the raw ID while a background
+lookup runs; the next message after resolution is ``Name|ID``, then ``Name``. Observed
+group rows still await a blocking lookup so the transcript can attribute immediately.
 """
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -41,14 +41,21 @@ class _FakeStore:
         self.rows.append((session_id, entry))
 
 
-def _adapter(monkeypatch):
+def _adapter(monkeypatch, tmp_path=None):
     for var in ("LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECRET",
-                "LINE_MENTION_KEYWORDS", "LINE_GROUP_KEYWORD"):
+                "LINE_MENTION_KEYWORDS", "LINE_GROUP_KEYWORD",
+                "LINE_SOFT_GATE", "LINE_SHOW_THINKING_BLOCKS"):
         monkeypatch.delenv(var, raising=False)
     from gateway.config import PlatformConfig
-    ad = LineAdapter(PlatformConfig(enabled=True, extra={
+    extra = {
         "channel_access_token": "tok", "channel_secret": "sec",
-        "mention_keywords": ["hermes"]}))
+        "mention_keywords": ["hermes"]}
+    if tmp_path is not None:
+        extra["contacts_file"] = str(tmp_path / "line_contacts.json")
+    else:
+        import tempfile
+        extra["contacts_file"] = str(Path(tempfile.mkdtemp()) / "line_contacts.json")
+    ad = LineAdapter(PlatformConfig(enabled=True, extra=extra))
     ad._client = MagicMock()
     ad._client.loading = AsyncMock()
     ad._client.mark_read = AsyncMock()
@@ -151,26 +158,22 @@ class TestDisplayNameFallback:
 
 
 # ---------------------------------------------------------------------------
-# DM display-name cache (the contract the feature promises; currently unobservable
-# because the dispatched event carries user_id as user_name)
+# DM display-name cache (staged: first event is the raw ID, lookup is in the background)
 # ---------------------------------------------------------------------------
 
 class TestDisplayNameContract:
 
     def test_dm_first_message_makes_no_display_name_lookup(self, monkeypatch):
-        """Current behavior: the DM path never calls get_user_profile at all -- only
-        addressed groups resolve the name on this path. Diagnostic only; the outcome
-        is that the dispatched event carries the raw ID."""
+        """Staged names: the first DM is dispatched with the raw ID while a background
+        profile lookup is scheduled so later messages can use the friendly name."""
         ad, store = _adapter(monkeypatch)
         ad._client.get_user_profile = AsyncMock(return_value={"displayName": "Alice"})
 
         asyncio.run(_deliver(ad, _dm_event("hello", user_id="U1")))
 
-        # Diagnostic: the current adapter does not look up a DM name on this path.
-        assert ad._client.get_user_profile.await_count == 0
-        # Outcome (current behavior): the dispatched event still carries the raw ID.
         event = ad.handle_message.await_args.args[0]
         assert event.source.user_name == "U1"
+        assert ad._client.get_user_profile.await_count >= 1
 
     def test_dm_repeat_message_makes_no_new_call(self, monkeypatch):
         """A second DM from U1 makes no new get_user_profile call."""
@@ -185,11 +188,11 @@ class TestDisplayNameContract:
         # Outcome: no new boundary call for the repeat.
         assert ad._client.get_user_profile.await_count == n_after_first
 
-    @pytest.mark.xfail(reason="DM display name is looked up but the dispatched event "
-                              "carries user_id as user_name (adapter.py:964), so the "
-                              "cached name never reaches the agent for DMs.")
+    @pytest.mark.xfail(reason="Staged display names: the first DM is dispatched with the raw ID "
+                              "while the profile lookup runs in the background; the cached name "
+                              "appears on the next message (Name|ID), not this first event.")
     def test_dm_event_carries_cached_display_name(self, monkeypatch):
-        """Intended behavior: a DM's event shows the user's cached display name."""
+        """Blocking first-message name (not staged): a DM's first event shows the cached name."""
         ad, store = _adapter(monkeypatch)
         ad._client.get_user_profile = AsyncMock(return_value={"displayName": "Alice"})
 
