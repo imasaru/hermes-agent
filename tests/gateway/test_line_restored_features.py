@@ -40,6 +40,7 @@ def _clear_line_env(monkeypatch):
         "LINE_SOFT_GATE", "LINE_SHOW_THINKING_BLOCKS",
         "LINE_GROUP_REPLY_MODE", "LINE_PUBLIC_URL", "LINE_HOST",
         "HERMES_LINE_FALLBACK_BEEPER", "HERMES_LINE_FALLBACK_SCRIPT",
+        "HERMES_LINE_FALLBACK_BEEPER_URL", "HERMES_LINE_FALLBACK_BEEPER_TOKEN", "HERMES_LINE_FALLBACK_CHAT_MAP",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -262,76 +263,191 @@ class TestWebhookVerification:
 # 429 / monthly quota → Beeper fallback
 # ---------------------------------------------------------------------------
 
+_BEEPER_TOKEN = "bdapi_TESTSECRET_never_log_me_1234567890"
+
+
+def _fb_adapter(monkeypatch, tmp_path, **extra):
+    base = {
+        "fallback_beeper": True,
+        "fallback_beeper_url": "http://beeper.test:23373",
+        "fallback_beeper_token": _BEEPER_TOKEN,
+        "line_fallback_chat_map": {"Cgroup": "974"},
+    }
+    base.update(extra)
+    ad = _adapter(monkeypatch, tmp_path, **base)
+    ad._client.push = AsyncMock(side_effect=RuntimeError('LINE push 429: {"message":"You have reached your monthly limit."}'))
+    return ad
+
+
 class TestBeeperQuotaFallback:
 
-    def test_429_push_falls_back_to_beeper(self, monkeypatch, tmp_path):
-        ad = _adapter(monkeypatch, tmp_path)
-        ad._client.push = AsyncMock(side_effect=RuntimeError("LINE push 429: monthly limit"))
-        (tmp_path / "fallback.py").write_text("")
-        ad._beeper_fallback_script_path = str(tmp_path / "fallback.py")
-        with patch("subprocess.run") as run:
-            run.return_value = SimpleNamespace(returncode=0, stderr="")
-            result = asyncio.run(ad.send("Uchat", "hello"))
-        assert result.success
-        assert result.message_id == "beeper_fallback"
-        run.assert_called_once()
-        args = run.call_args.args[0]
-        assert args[0] == "python3"
-        assert args[1] == str(tmp_path / "fallback.py")
-        assert args[2] == "Uchat"
-        env = run.call_args.kwargs["env"]
-        assert env.get("HERMES_LINE_FALLBACK_BEEPER") == "on"
+    def test_success_builds_rest_request_with_mapped_chat_and_plain_text(self, monkeypatch, tmp_path):
+        ad = _fb_adapter(monkeypatch, tmp_path)
+        ad._beeper_post = AsyncMock(return_value=(200, '{"chatID":"974","pendingMessageID":"p1"}'))
+        result = asyncio.run(ad.send("Cgroup", "**hello** <think>secret plan</think>world"))
+        assert result.success and result.message_id == "p1"
+        url, token, body = ad._beeper_post.await_args.args
+        assert url == "http://beeper.test:23373/v1/chats/974/messages"
+        assert token == _BEEPER_TOKEN
+        assert set(body) == {"text"}
+        assert "hello" in body["text"] and "world" in body["text"]
+        assert "secret plan" not in body["text"] and "{'type'" not in body["text"]
+        assert ad._bot_recently_sent("Cgroup")
+
+    def test_plain_text_joins_parts_and_describes_media(self):
+        txt = _line._messages_plain_text([
+            {"type": "text", "text": "a"}, {"type": "image", "originalContentUrl": "x"}, {"type": "text", "text": "b"}])
+        assert txt == "a\n\n[image]\n\nb"
+
+    def test_unmapped_chat_refuses(self, monkeypatch, tmp_path, caplog):
+        ad = _fb_adapter(monkeypatch, tmp_path)
+        ad._beeper_post = AsyncMock(return_value=(200, "{}"))
+        with caplog.at_level(logging.WARNING):
+            result = asyncio.run(ad.send("Cother", "hello"))
+        assert not result.success
+        ad._beeper_post.assert_not_awaited()
+        assert "no Beeper chat mapped" in caplog.text
+
+    def test_dm_unmapped_refuses(self, monkeypatch, tmp_path):
+        ad = _fb_adapter(monkeypatch, tmp_path)
+        ad._beeper_post = AsyncMock(return_value=(200, "{}"))
+        assert not asyncio.run(ad.send("Uevan", "hi")).success
+        ad._beeper_post.assert_not_awaited()
+
+    def test_disabled_gate_does_not_call(self, monkeypatch, tmp_path):
+        ad = _fb_adapter(monkeypatch, tmp_path, fallback_beeper=False)
+        ad._beeper_post = AsyncMock(return_value=(200, "{}"))
+        assert not asyncio.run(ad.send("Cgroup", "hello")).success
+        ad._beeper_post.assert_not_awaited()
+
+    def test_env_off_overrides(self, monkeypatch, tmp_path):
+        ad = _fb_adapter(monkeypatch, tmp_path)
+        monkeypatch.setenv("HERMES_LINE_FALLBACK_BEEPER", "off")
+        ad2 = LineAdapter(_cfg(tmp_path, fallback_beeper=True, fallback_beeper_url="http://x",
+                               fallback_beeper_token="t", line_fallback_chat_map={"Cgroup": "974"}))
+        assert ad2._beeper_fallback_enabled is False
+
+    def test_chat_map_env_parsing(self):
+        assert _line._parse_chat_map('{"C1": 974}') == {"C1": "974"}
+        assert _line._parse_chat_map("C1=974,C2=975") == {"C1": "974", "C2": "975"}
+        assert _line._parse_chat_map("") == {}
 
     def test_non_quota_error_does_not_call_beeper(self, monkeypatch, tmp_path):
-        ad = _adapter(monkeypatch, tmp_path)
+        ad = _fb_adapter(monkeypatch, tmp_path)
         ad._client.push = AsyncMock(side_effect=RuntimeError("LINE push 500: boom"))
-        with patch("subprocess.run") as run:
-            result = asyncio.run(ad.send("Uchat", "hello"))
-        assert not result.success
-        run.assert_not_called()
+        ad._beeper_post = AsyncMock(return_value=(200, "{}"))
+        assert not asyncio.run(ad.send("Cgroup", "hello")).success
+        ad._beeper_post.assert_not_awaited()
 
+    def test_401_logged_as_failure_without_token(self, monkeypatch, tmp_path, caplog):
+        ad = _fb_adapter(monkeypatch, tmp_path)
+        ad._beeper_post = AsyncMock(return_value=(401, '{"message":"Unauthorized","echo":"%s"}' % _BEEPER_TOKEN))
+        with caplog.at_level(logging.DEBUG):
+            result = asyncio.run(ad.send("Cgroup", "hello"))
+        assert not result.success
+        assert "HTTP 401" in caplog.text and "Unauthorized" in caplog.text
+        assert _BEEPER_TOKEN not in caplog.text
+        assert not ad._fallback_sent
+
+    def test_token_never_logged_on_success_or_error(self, monkeypatch, tmp_path, caplog):
+        ad = _fb_adapter(monkeypatch, tmp_path)
+        ad._beeper_post = AsyncMock(side_effect=RuntimeError(f"conn refused {_BEEPER_TOKEN}"))
+        with caplog.at_level(logging.DEBUG):
+            asyncio.run(ad.send("Cgroup", "hello"))
+            ad._beeper_post = AsyncMock(return_value=(200, "{}"))
+            asyncio.run(ad.send("Cgroup", "hello again"))
+        assert _BEEPER_TOKEN not in caplog.text
+
+    def test_real_http_request_shape(self, monkeypatch, tmp_path):
+        ad = _fb_adapter(monkeypatch, tmp_path)
+        seen = {}
+
+        class _Resp:
+            status = 200
+            async def text(self):
+                return "{}"
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                return False
+
+        class _Sess:
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                return False
+            def post(self, url, json=None, headers=None):
+                seen.update(url=url, json=json, headers=headers)
+                return _Resp()
+
+        monkeypatch.setattr(_LineClient, "_session", staticmethod(lambda timeout: _Sess()))
+        status, _ = asyncio.run(ad._beeper_post("http://b/v1/chats/974/messages", "tkn", {"text": "x"}))
+        assert status == 200 and seen["json"] == {"text": "x"}
+        assert seen["headers"]["Authorization"] == "Bearer tkn"
+
+    def test_echo_of_fallback_send_is_dropped(self, monkeypatch, tmp_path):
+        ad = _fb_adapter(monkeypatch, tmp_path)
+        ad._beeper_post = AsyncMock(return_value=(200, "{}"))
+        asyncio.run(ad.send("Cgroup", "Hermes reply text"))
+        store_rows = []
+        ad._observe_group_message = lambda *a, **k: store_rows.append(a)
+        # Arrives from Evan's account (not the bot), addressed or not: must be dropped.
+        asyncio.run(_deliver(ad, _group_event("hermes reply   text", user_id="Uevan", group_id="Cgroup")))
+        asyncio.run(_deliver(ad, _group_event("Hermes reply text", user_id="Uevan", group_id="Cgroup", mid="m2")))
+        ad.handle_message.assert_not_awaited()
+        assert store_rows == []
+        # A different message still flows.
+        asyncio.run(_deliver(ad, _group_event("hermes something else", user_id="Uevan", group_id="Cgroup", mid="m3")))
+        ad.handle_message.assert_awaited()
+
+    def test_echo_guard_expires(self, monkeypatch, tmp_path):
+        ad = _fb_adapter(monkeypatch, tmp_path)
+        ad._fallback_sent["Cgroup"] = [(time.time() - 601, "hermes reply text")]
+        assert not ad._is_fallback_echo("Cgroup", "Hermes reply text")
+
+    def test_rate_cap(self, monkeypatch, tmp_path, caplog):
+        ad = _fb_adapter(monkeypatch, tmp_path)
+        ad._beeper_post = AsyncMock(return_value=(200, "{}"))
+        results = [asyncio.run(ad.send("Cgroup", f"msg {i}")).success for i in range(7)]
+        assert results == [True] * 5 + [False] * 2
+        assert ad._beeper_post.await_count == 5
+
+    def test_silent_not_sent(self, monkeypatch, tmp_path):
+        ad = _fb_adapter(monkeypatch, tmp_path)
+        ad._beeper_post = AsyncMock(return_value=(200, "{}"))
+        res = asyncio.run(ad._try_beeper_fallback("Cgroup", [{"type": "text", "text": "[SILENT]"}], RuntimeError("429")))
+        assert res is not None and res.success
+        ad._beeper_post.assert_not_awaited()
 
     def test_fallback_does_not_block_event_loop(self, monkeypatch, tmp_path):
-        import time as _time
-        ad = _adapter(monkeypatch, tmp_path)
-        ad._client.push = AsyncMock(side_effect=RuntimeError("LINE push 429: monthly limit"))
-        (tmp_path / "fallback.py").write_text("")
-        ad._beeper_fallback_script_path = str(tmp_path / "fallback.py")
+        ad = _fb_adapter(monkeypatch, tmp_path)
 
-        def slow_run(*a, **k):
-            _time.sleep(0.5)
-            return SimpleNamespace(returncode=0, stderr="")
+        async def slow_post(url, token, body):
+            await asyncio.sleep(0.5)
+            return 200, "{}"
 
+        ad._beeper_post = slow_post
         ticks = []
 
         async def ticker():
             for _ in range(20):
-                ticks.append(_time.monotonic())
+                ticks.append(time.monotonic())
                 await asyncio.sleep(0.02)
 
         async def main():
             t = asyncio.create_task(ticker())
-            res = await ad.send("Uchat", "hello")
+            res = await ad.send("Cgroup", "hello")
             await t
             return res
 
-        with patch("subprocess.run", side_effect=slow_run):
-            result = asyncio.run(main())
-        assert result.success and result.message_id == "beeper_fallback"
-        # With a blocking call the ticker would stall ~0.5s; it must keep ticking.
+        result = asyncio.run(main())
+        assert result.success
         gaps = [b - a for a, b in zip(ticks, ticks[1:])]
         assert len(ticks) == 20 and max(gaps) < 0.3
 
-    def test_missing_script_logs_warning_and_fails(self, monkeypatch, tmp_path, caplog):
-        import logging
-        ad = _adapter(monkeypatch, tmp_path)
-        ad._client.push = AsyncMock(side_effect=RuntimeError("LINE push 429: monthly limit"))
-        ad._beeper_fallback_script_path = str(tmp_path / "missing.py")
-        with patch("subprocess.run") as run, caplog.at_level(logging.WARNING):
-            result = asyncio.run(ad.send("Uchat", "hello"))
-        assert not result.success
-        run.assert_not_called()
-        assert "fallback script not found" in caplog.text
+    def test_no_subprocess_used(self):
+        import inspect
+        assert "subprocess" not in inspect.getsource(_line)
 
 
 # ---------------------------------------------------------------------------

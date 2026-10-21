@@ -62,7 +62,9 @@ LINE_GROUP_MEMBER_PROFILE_URL_FMT = "https://api.line.me/v2/bot/group/{group_id}
 LINE_ROOM_MEMBER_PROFILE_URL_FMT = "https://api.line.me/v2/bot/room/{room_id}/member/{user_id}"
 LINE_GROUP_PROFILE_URL = "https://api.line.me/v2/bot/group/{group_id}/summary"
 LINE_ROOM_PROFILE_URL = "https://api.line.me/v2/bot/room/{room_id}/summary"
-_DEFAULT_BEEPER_FALLBACK_SCRIPT = "/root/.hermes/profiles/luman/scripts/line_fallback_send.py"
+BEEPER_FALLBACK_TTL_SECONDS = 600  # echo-guard window and rate-cap window
+BEEPER_FALLBACK_MAX_PER_WINDOW = 5  # per chat, stops 429 → fallback → echo loops
+_BEEPER_ERROR_BODY_MAX = 300
 LINE_PER_BUBBLE_CHARS = 5000  # LINE hard limit
 LINE_SAFE_BUBBLE_CHARS = 4500  # conservative chunking limit
 LINE_MAX_MESSAGES_PER_CALL = 5
@@ -503,6 +505,45 @@ def _truthy_env(name: str, default: bool = False) -> bool:
     return default if v is None else v.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _coerce_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_chat_map(raw: Any) -> Dict[str, str]:
+    """``{LINE chat id: Beeper chatID}`` from a dict, JSON object, or ``C1=974,C2=975`` string."""
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if not raw:
+            return {}
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raw = dict(part.split("=", 1) for part in raw.split(",") if "=" in part)
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k).strip(): str(v).strip() for k, v in raw.items() if str(k).strip() and str(v).strip()}
+
+
+def _normalize_echo_text(text: str) -> str:
+    return re.sub(r"\s+", " ", strip_markdown_preserving_urls(text or "")).strip().lower()
+
+
+def _messages_plain_text(messages: list[dict[str, Any]]) -> str:
+    """Join LINE message objects into one plain-text body; describe non-text items."""
+    parts: list[str] = []
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        if m.get("type") == "text":
+            if m.get("text"):
+                parts.append(str(m["text"]))
+        elif m.get("type"):
+            parts.append(f"[{m['type']}]")
+    return "\n\n".join(parts).strip()
+
+
 def _credentials(config) -> tuple[str, str]:
     """Return ``(channel_access_token, channel_secret)`` from scoped secrets, then ``extra``."""
     extra = getattr(config, "extra", {}) or {}
@@ -606,8 +647,16 @@ class LineAdapter(BasePlatformAdapter):
         self._soft_gate = _truthy_env("LINE_SOFT_GATE", bool(extra.get("soft_gate", False)))
         self._show_thinking_blocks = _truthy_env(
             "LINE_SHOW_THINKING_BLOCKS", bool(extra.get("show_thinking_blocks", False)))
-        self._beeper_fallback_script_path = str(
-            env_or("HERMES_LINE_FALLBACK_SCRIPT", "fallback_beeper_script", _DEFAULT_BEEPER_FALLBACK_SCRIPT) or "")
+        # 429 / monthly-quota fallback via the Beeper Client API (POST /v1/chats/{chatID}/messages).
+        self._beeper_fallback_enabled = _truthy_env(
+            "HERMES_LINE_FALLBACK_BEEPER", _coerce_bool(extra.get("fallback_beeper", False)))
+        self._beeper_fallback_url = str(
+            env_or("HERMES_LINE_FALLBACK_BEEPER_URL", "fallback_beeper_url", "") or "").rstrip("/")
+        self._beeper_fallback_token = str(
+            env_or("HERMES_LINE_FALLBACK_BEEPER_TOKEN", "fallback_beeper_token", "") or "").strip()
+        self._beeper_chat_map = _parse_chat_map(
+            _get_scoped_secret("HERMES_LINE_FALLBACK_CHAT_MAP") or extra.get("line_fallback_chat_map") or {})
+        self._fallback_sent: Dict[str, List[Tuple[float, str]]] = {}  # chat_id → [(ts, normalized text)]
         self._mention_patterns = self._compile_mention_patterns()
         self._load_line_contacts()
 
@@ -1232,6 +1281,11 @@ class LineAdapter(BasePlatformAdapter):
         source = event.get("source") or {}
         chat_id, chat_type = _resolve_chat(source)
         user_id = source.get("userId", "") or chat_id
+        # Drop our own Beeper-fallback sends coming back through the webhook (they are
+        # posted from Evan's account, so the bot-user-id check cannot catch them).
+        if msg_type == "text" and self._is_fallback_echo(chat_id, msg.get("text", "") or ""):
+            logger.info("LINE: dropping echo of Beeper fallback send in %s", chat_id)
+            return
         # If get_bot_user_id failed at startup, the webhook's destination is this bot.
         if not self._bot_user_id:
             dest = event.get("destination")
@@ -1429,34 +1483,76 @@ class LineAdapter(BasePlatformAdapter):
             chat_id, _text_messages(content, keep_thinking=self._show_thinking_blocks),
             force_push=force_push, text=True)
 
-    async def _try_beeper_fallback(self, chat_id: str, messages: list[dict[str, Any]], exc: BaseException) -> Optional[SendResult]:
-        """On monthly-quota / 429, retry delivery via the Beeper fallback script.
+    def _prune_fallback_sent(self, chat_id: str) -> List[Tuple[float, str]]:
+        cutoff = time.time() - BEEPER_FALLBACK_TTL_SECONDS
+        live = [e for e in self._fallback_sent.get(chat_id, []) if e[0] > cutoff]
+        if live:
+            self._fallback_sent[chat_id] = live
+        else:
+            self._fallback_sent.pop(chat_id, None)
+        return live
 
-        The script runs in a worker thread so the event loop never blocks.
-        Returns ``None`` (caller reports failure) when not applicable or on failure.
+    def _is_fallback_echo(self, chat_id: str, text: str) -> bool:
+        """True when ``text`` matches something we sent via Beeper in this chat recently."""
+        if not chat_id or not text or chat_id not in self._fallback_sent:
+            return False
+        norm = _normalize_echo_text(text)
+        return bool(norm) and any(norm == sent for _, sent in self._prune_fallback_sent(chat_id))
+
+    async def _beeper_post(self, url: str, token: str, body: dict[str, Any]) -> tuple[int, str]:
+        """POST JSON to the Beeper Client API → ``(status, response text)``."""
+        async with _LineClient._session(30.0) as session:
+            async with session.post(url, json=body, headers={"Authorization": f"Bearer {token}"}) as resp:
+                return resp.status, await resp.text()
+
+    async def _try_beeper_fallback(self, chat_id: str, messages: list[dict[str, Any]], exc: BaseException) -> Optional[SendResult]:
+        """On monthly-quota / 429, deliver via the Beeper Client API (Evan's LINE account).
+
+        Gated by ``HERMES_LINE_FALLBACK_BEEPER``; requires a URL, token and an explicit
+        LINE chat → Beeper chat mapping. Returns ``None`` (caller reports failure) otherwise.
         """
         err = str(exc)
         if "monthly" not in err.lower() and "429" not in err:
             return None
-        import subprocess
-        script = self._beeper_fallback_script_path or _DEFAULT_BEEPER_FALLBACK_SCRIPT
-        if not os.path.isfile(script):
-            logger.warning("LINE: Beeper fallback script not found: %s", script)
+        if not self._beeper_fallback_enabled:
+            logger.info("LINE: push quota hit; Beeper fallback disabled (HERMES_LINE_FALLBACK_BEEPER)")
             return None
-        fallback_env = os.environ.copy()
-        fallback_env["HERMES_LINE_FALLBACK_BEEPER"] = "on"
+        if not self._beeper_fallback_url or not self._beeper_fallback_token:
+            logger.warning("LINE: Beeper fallback enabled but URL or token is not configured")
+            return None
+        beeper_chat = self._beeper_chat_map.get(chat_id)
+        if not beeper_chat:
+            logger.warning("LINE: Beeper fallback refused: no Beeper chat mapped for %s", chat_id)
+            return None
+        text = _messages_plain_text(messages)
+        if not self._show_thinking_blocks:
+            text = _strip_think_blocks(text)
+        text = text.strip()
+        if not text or text == "[SILENT]":
+            return SendResult(success=True, message_id=None)
+        recent = self._prune_fallback_sent(chat_id)
+        if len(recent) >= BEEPER_FALLBACK_MAX_PER_WINDOW:
+            logger.warning(
+                "LINE: Beeper fallback rate cap hit for %s (%d sends in %ds); dropping",
+                chat_id, len(recent), BEEPER_FALLBACK_TTL_SECONDS)
+            return None
+        url = f"{self._beeper_fallback_url}/v1/chats/{_urlquote(beeper_chat, safe='')}/messages"
         try:
-            result = await asyncio.to_thread(
-                subprocess.run,
-                ["python3", script, chat_id, str(messages)],
-                env=fallback_env, capture_output=True, text=True, timeout=30,
-            )
-            if result.returncode == 0:
-                logger.info("LINE: fallback to Beeper MCP succeeded")
-                return SendResult(success=True, message_id="beeper_fallback")
-            logger.warning("LINE: Beeper fallback failed: %s", result.stderr)
+            status, body = await self._beeper_post(url, self._beeper_fallback_token, {"text": text})
         except Exception as fallback_exc:
-            logger.warning("LINE: Beeper fallback exception: %s", fallback_exc)
+            logger.warning("LINE: Beeper fallback request error: %s", type(fallback_exc).__name__)
+            return None
+        if 200 <= status < 300:
+            message_id = None
+            with contextlib.suppress(Exception):
+                data = json.loads(body or "{}")
+                message_id = data.get("pendingMessageID") or data.get("messageID") or data.get("id")
+            self._fallback_sent.setdefault(chat_id, []).append((time.time(), _normalize_echo_text(text)))
+            self._note_bot_sent(chat_id)
+            logger.info("LINE: delivered via Beeper fallback to Beeper chat %s (HTTP %s)", beeper_chat, status)
+            return SendResult(success=True, message_id=str(message_id) if message_id else "beeper_fallback")
+        snippet = (body or "").replace(self._beeper_fallback_token, "***")[:_BEEPER_ERROR_BODY_MAX]
+        logger.warning("LINE: Beeper fallback failed: HTTP %s: %s", status, snippet)
         return None
 
     def _consume_reply_token(self, chat_id: str) -> tuple[str, bool]:
