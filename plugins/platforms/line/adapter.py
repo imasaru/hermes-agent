@@ -62,7 +62,9 @@ LINE_GROUP_MEMBER_PROFILE_URL_FMT = "https://api.line.me/v2/bot/group/{group_id}
 LINE_ROOM_MEMBER_PROFILE_URL_FMT = "https://api.line.me/v2/bot/room/{room_id}/member/{user_id}"
 LINE_GROUP_PROFILE_URL = "https://api.line.me/v2/bot/group/{group_id}/summary"
 LINE_ROOM_PROFILE_URL = "https://api.line.me/v2/bot/room/{room_id}/summary"
-BEEPER_FALLBACK_TTL_SECONDS = 600  # echo-guard window and rate-cap window
+BEEPER_FALLBACK_TTL_SECONDS = 600  # rate-cap window
+BEEPER_FALLBACK_ECHO_TTL_SECONDS = 1800  # default echo-guard window (configurable)
+LINE_MESSAGE_ID_DEDUP_TTL_SECONDS = 86400
 BEEPER_FALLBACK_MAX_PER_WINDOW = 5  # per chat, stops 429 → fallback → echo loops
 _BEEPER_ERROR_BODY_MAX = 300
 LINE_PER_BUBBLE_CHARS = 5000  # LINE hard limit
@@ -656,7 +658,14 @@ class LineAdapter(BasePlatformAdapter):
             env_or("HERMES_LINE_FALLBACK_BEEPER_TOKEN", "fallback_beeper_token", "") or "").strip()
         self._beeper_chat_map = _parse_chat_map(
             _get_scoped_secret("HERMES_LINE_FALLBACK_CHAT_MAP") or extra.get("line_fallback_chat_map") or {})
-        self._fallback_sent: Dict[str, List[Tuple[float, str]]] = {}  # chat_id → [(ts, normalized text)]
+        # Echo guard: (chat_id, sha1(normalized text)) → (sent_at, normalized text, Beeper message id).
+        self._fallback_sent: Dict[Tuple[str, str], Tuple[float, str, Optional[str]]] = {}
+        self._fallback_send_times: Dict[str, List[float]] = {}  # chat_id → send timestamps (rate cap)
+        self._fallback_echo_ttl = _coerce(
+            float, env_or("HERMES_LINE_FALLBACK_ECHO_TTL_SECONDS", "fallback_echo_ttl_seconds",
+                          BEEPER_FALLBACK_ECHO_TTL_SECONDS), float(BEEPER_FALLBACK_ECHO_TTL_SECONDS))
+        # Inbound dedupe on LINE message.id (in addition to webhookEventId).
+        self._msg_dedup = MessageDeduplicator(max_size=5000, ttl_seconds=LINE_MESSAGE_ID_DEDUP_TTL_SECONDS)
         self._mention_patterns = self._compile_mention_patterns()
         self._load_line_contacts()
 
@@ -1087,6 +1096,9 @@ class LineAdapter(BasePlatformAdapter):
         Uses bridged display name for attribution. Does NOT mark read — unread dot
         stays as a "will Luman respond?" signal. Does NOT dispatch to LLM.
         """
+        if self._is_fallback_echo(chat_id, text):
+            logger.info("LINE: not observing echo of Beeper fallback send in %s", chat_id)
+            return
         store = getattr(self, "_session_store", None)
         if not store:
             return
@@ -1259,6 +1271,15 @@ class LineAdapter(BasePlatformAdapter):
         if webhook_event_id and self._dedup.is_duplicate(webhook_event_id):  # at-least-once redelivery
             logger.debug("LINE: ignoring duplicate webhook event %s", webhook_event_id)
             return
+        if event_type == "message":
+            line_msg_id = str((event.get("message") or {}).get("id", "") or "")
+            redelivery = bool((event.get("deliveryContext") or {}).get("isRedelivery"))
+            # Redelivery is only skipped when this message id was already processed.
+            if line_msg_id and self._msg_dedup.is_duplicate(line_msg_id):
+                logger.info("LINE: ignoring duplicate message id %s (redelivery=%s)", line_msg_id, redelivery)
+                return
+            if redelivery:
+                logger.info("LINE: processing unseen redelivered message %s", line_msg_id or "?")
         if self._bot_user_id and source.get("userId", "") == self._bot_user_id:
             return
         if not _allowed_for_source(source, allow_all=self.allow_all, user_ids=self.allowed_users,
@@ -1283,7 +1304,8 @@ class LineAdapter(BasePlatformAdapter):
         user_id = source.get("userId", "") or chat_id
         # Drop our own Beeper-fallback sends coming back through the webhook (they are
         # posted from Evan's account, so the bot-user-id check cannot catch them).
-        if msg_type == "text" and self._is_fallback_echo(chat_id, msg.get("text", "") or ""):
+        echo_text = (msg.get("text", "") or "") if msg_type == "text" else (f"[{msg_type}]" if msg_type else "")
+        if echo_text and self._is_fallback_echo(chat_id, echo_text):
             logger.info("LINE: dropping echo of Beeper fallback send in %s", chat_id)
             return
         # If get_bot_user_id failed at startup, the webhook's destination is this bot.
@@ -1483,25 +1505,41 @@ class LineAdapter(BasePlatformAdapter):
             chat_id, _text_messages(content, keep_thinking=self._show_thinking_blocks),
             force_push=force_push, text=True)
 
-    def _prune_fallback_sent(self, chat_id: str) -> List[Tuple[float, str]]:
+    def _prune_fallback_sent(self) -> None:
+        cutoff = time.time() - self._fallback_echo_ttl
+        for key in [k for k, v in self._fallback_sent.items() if v[0] <= cutoff]:
+            del self._fallback_sent[key]
+
+    def _recent_fallback_sends(self, chat_id: str) -> List[float]:
         cutoff = time.time() - BEEPER_FALLBACK_TTL_SECONDS
-        live = [e for e in self._fallback_sent.get(chat_id, []) if e[0] > cutoff]
+        live = [ts for ts in self._fallback_send_times.get(chat_id, []) if ts > cutoff]
         if live:
-            self._fallback_sent[chat_id] = live
+            self._fallback_send_times[chat_id] = live
         else:
-            self._fallback_sent.pop(chat_id, None)
+            self._fallback_send_times.pop(chat_id, None)
         return live
 
+    def _record_fallback_send(self, chat_id: str, text: str, beeper_message_id: Optional[str]) -> None:
+        norm = _normalize_echo_text(text)
+        now = time.time()
+        if norm:
+            digest = hashlib.sha1(norm.encode("utf-8")).hexdigest()
+            self._fallback_sent[(chat_id, digest)] = (now, norm, beeper_message_id)
+        self._fallback_send_times.setdefault(chat_id, []).append(now)
+
     def _is_fallback_echo(self, chat_id: str, text: str) -> bool:
-        """True when ``text`` matches something we sent via Beeper in this chat recently."""
-        if not chat_id or not text or chat_id not in self._fallback_sent:
+        """True when ``text`` matches something we sent via Beeper in this chat within the TTL."""
+        if not chat_id or not text or not self._fallback_sent:
             return False
         norm = _normalize_echo_text(text)
         if not norm:
             return False
-        # Exact match, or a long-enough piece of it (the network may split a long send).
-        return any(norm == sent or (len(norm) >= 20 and norm in sent)
-                   for _, sent in self._prune_fallback_sent(chat_id))
+        self._prune_fallback_sent()
+        if (chat_id, hashlib.sha1(norm.encode("utf-8")).hexdigest()) in self._fallback_sent:
+            return True
+        # A long-enough piece of a send (the network may split a long message).
+        return len(norm) >= 20 and any(
+            cid == chat_id and norm in sent for (cid, _), (_, sent, _) in self._fallback_sent.items())
 
     async def _beeper_post(self, url: str, token: str, body: dict[str, Any]) -> tuple[int, str]:
         """POST JSON to the Beeper Client API → ``(status, response text)``."""
@@ -1534,7 +1572,7 @@ class LineAdapter(BasePlatformAdapter):
         text = text.strip()
         if not text or text == "[SILENT]":
             return SendResult(success=True, message_id=None)
-        recent = self._prune_fallback_sent(chat_id)
+        recent = self._recent_fallback_sends(chat_id)
         if len(recent) >= BEEPER_FALLBACK_MAX_PER_WINDOW:
             logger.warning(
                 "LINE: Beeper fallback rate cap hit for %s (%d sends in %ds); dropping",
@@ -1551,7 +1589,7 @@ class LineAdapter(BasePlatformAdapter):
             with contextlib.suppress(Exception):
                 data = json.loads(body or "{}")
                 message_id = data.get("pendingMessageID") or data.get("messageID") or data.get("id")
-            self._fallback_sent.setdefault(chat_id, []).append((time.time(), _normalize_echo_text(text)))
+            self._record_fallback_send(chat_id, text, str(message_id) if message_id else None)
             self._note_bot_sent(chat_id)
             logger.info("LINE: delivered via Beeper fallback to Beeper chat %s (HTTP %s)", beeper_chat, status)
             return SendResult(success=True, message_id=str(message_id) if message_id else "beeper_fallback")

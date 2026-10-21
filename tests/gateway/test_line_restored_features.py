@@ -416,7 +416,7 @@ class TestBeeperQuotaFallback:
 
     def test_echo_of_split_long_send_dropped(self, monkeypatch, tmp_path):
         ad = _fb_adapter(monkeypatch, tmp_path, line_fallback_chat_map={"Uevan": "1090"})
-        ad._fallback_sent["Uevan"] = [(time.time(), "first part of a long reply. second part of it")]
+        ad._record_fallback_send("Uevan", "first part of a long reply. second part of it", None)
         assert ad._is_fallback_echo("Uevan", "second part of it")  is False  # < 20 chars
         assert ad._is_fallback_echo("Uevan", "first part of a long reply.")
         assert not ad._is_fallback_echo("Cgroup", "first part of a long reply.")
@@ -426,10 +426,57 @@ class TestBeeperQuotaFallback:
         assert m == {"Cda21": "974", "Ue44": "1090"}
         assert _line._parse_chat_map(" Cda21 = 974 , Ue44=1090 ") == {"Cda21": "974", "Ue44": "1090"}
 
-    def test_echo_guard_expires(self, monkeypatch, tmp_path):
+    def test_echo_guard_ttl_default_30min(self, monkeypatch, tmp_path):
         ad = _fb_adapter(monkeypatch, tmp_path)
-        ad._fallback_sent["Cgroup"] = [(time.time() - 601, "hermes reply text")]
+        assert ad._fallback_echo_ttl == 1800
+        ad._record_fallback_send("Cgroup", "Hermes reply text", "bm1")
+        key = next(iter(ad._fallback_sent))
+        assert key[0] == "Cgroup" and len(key[1]) == 40  # chat + sha1
+        assert ad._fallback_sent[key][2] == "bm1"
+        assert ad._is_fallback_echo("Cgroup", "Hermes reply text")
+        ts, norm, bid = ad._fallback_sent[key]
+        ad._fallback_sent[key] = (time.time() - 1801, norm, bid)
         assert not ad._is_fallback_echo("Cgroup", "Hermes reply text")
+
+    def test_echo_ttl_configurable(self, monkeypatch, tmp_path):
+        ad = _fb_adapter(monkeypatch, tmp_path, fallback_echo_ttl_seconds=60)
+        assert ad._fallback_echo_ttl == 60
+
+    def test_echo_within_ttl_dropped_after_ttl_processed(self, monkeypatch, tmp_path):
+        ad = _fb_adapter(monkeypatch, tmp_path)
+        ad._beeper_post = AsyncMock(return_value=(200, '{"pendingMessageID":"bm9"}'))
+        asyncio.run(ad.send("Cgroup", "Hermes reply text"))
+        assert any(v[2] == "bm9" for v in ad._fallback_sent.values())
+        asyncio.run(_deliver(ad, _group_event("hermes reply text", user_id="Uevan", group_id="Cgroup")))
+        ad.handle_message.assert_not_awaited()
+        for k, (ts, norm, bid) in list(ad._fallback_sent.items()):
+            ad._fallback_sent[k] = (ts - 3600, norm, bid)
+        asyncio.run(_deliver(ad, _group_event("hermes reply text", user_id="Uevan", group_id="Cgroup", mid="m2")))
+        ad.handle_message.assert_awaited_once()
+
+    def test_echo_other_chat_not_dropped(self, monkeypatch, tmp_path):
+        ad = _fb_adapter(monkeypatch, tmp_path)
+        ad._record_fallback_send("Cgroup", "Hermes reply text", None)
+        asyncio.run(_deliver(ad, _group_event("hermes reply text", user_id="Uevan", group_id="Cother")))
+        ad.handle_message.assert_awaited_once()
+
+    def test_echo_non_text_type_dropped(self, monkeypatch, tmp_path):
+        ad = _fb_adapter(monkeypatch, tmp_path)
+        ad._download_media = AsyncMock(return_value=(None, None))
+        ad._record_fallback_send("Uevan", "[image]", None)
+        ev = _dm_event("", user_id="Uevan")
+        ev["message"] = {"type": "image", "id": "mimg"}
+        asyncio.run(_deliver(ad, ev))
+        ad.handle_message.assert_not_awaited()
+
+    def test_observe_path_drops_echo(self, monkeypatch, tmp_path):
+        ad = _fb_adapter(monkeypatch, tmp_path)
+        store = MagicMock()
+        ad._session_store = store
+        ad._record_fallback_send("Cgroup", "plain group chatter here", None)
+        ad._observe_group_message("Cgroup", "Uevan", "Evan", "plain group chatter here", message_id="x")
+        store.get_or_create_session.assert_not_called()
+        store.append_to_transcript.assert_not_called()
 
     def test_rate_cap(self, monkeypatch, tmp_path, caplog):
         ad = _fb_adapter(monkeypatch, tmp_path)
@@ -759,3 +806,43 @@ class TestUnfenceAndHelpers:
         msg = {"quotedMessageId": "mid-9"}
         assert ad._walk_qid(msg) == "mid-9"
         assert ad._walk_quoted_message_id(msg) == "mid-9"
+
+
+# ---------------------------------------------------------------------------
+# Inbound dedupe: webhookEventId + message.id + redelivery
+# ---------------------------------------------------------------------------
+
+class TestInboundDedupe:
+
+    def _ev(self, *, eid, mid, redelivery=False, text="hello"):
+        ev = _dm_event(text, user_id="U1", mid=mid)
+        ev["webhookEventId"] = eid
+        ev["deliveryContext"] = {"isRedelivery": redelivery}
+        return ev
+
+    def test_same_event_id_dropped(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        ad.allow_all = True
+        asyncio.run(ad._dispatch_event(self._ev(eid="E1", mid="M1")))
+        asyncio.run(ad._dispatch_event(self._ev(eid="E1", mid="M1")))
+        assert ad.handle_message.await_count == 1
+
+    def test_same_message_id_different_event_id_dropped(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        ad.allow_all = True
+        asyncio.run(ad._dispatch_event(self._ev(eid="E1", mid="M1")))
+        asyncio.run(ad._dispatch_event(self._ev(eid="E2", mid="M1", redelivery=True)))
+        assert ad.handle_message.await_count == 1
+
+    def test_unseen_redelivery_processed(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        ad.allow_all = True
+        asyncio.run(ad._dispatch_event(self._ev(eid="E9", mid="M9", redelivery=True)))
+        assert ad.handle_message.await_count == 1
+
+    def test_different_messages_processed(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        ad.allow_all = True
+        asyncio.run(ad._dispatch_event(self._ev(eid="E1", mid="M1")))
+        asyncio.run(ad._dispatch_event(self._ev(eid="E2", mid="M2", text="another")))
+        assert ad.handle_message.await_count == 2
