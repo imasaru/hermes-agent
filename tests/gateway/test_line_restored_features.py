@@ -1,0 +1,575 @@
+"""Regression tests for LINE adapter features restored from a0c3fd2653.
+
+These must fail if a restored feature is removed again: staged display names,
+contacts persistence, webhook verification, 429/Beeper fallback, LINE_SOFT_GATE,
+LINE_SHOW_THINKING_BLOCKS, group/room names, room member profiles, session titles,
+media builders, reply-state prune/find_pending_for_chat, and _unfence.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from tests.gateway._plugin_adapter_loader import load_plugin_adapter
+
+_line = load_plugin_adapter("line")
+LineAdapter = _line.LineAdapter
+RequestCache = _line.RequestCache
+State = _line.State
+_unfence = _line._unfence
+_image_message = _line._image_message
+_audio_message = _line._audio_message
+_video_message = _line._video_message
+_text_messages = _line._text_messages
+_LineClient = _line._LineClient
+strip_markdown_preserving_urls = _line.strip_markdown_preserving_urls
+
+
+def _clear_line_env(monkeypatch):
+    for var in (
+        "LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECRET",
+        "LINE_MENTION_KEYWORDS", "LINE_GROUP_KEYWORD",
+        "LINE_SOFT_GATE", "LINE_SHOW_THINKING_BLOCKS",
+        "LINE_GROUP_REPLY_MODE", "LINE_PUBLIC_URL", "LINE_HOST",
+        "HERMES_LINE_FALLBACK_BEEPER", "HERMES_LINE_FALLBACK_SCRIPT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
+def _cfg(tmp_path, **extra):
+    from gateway.config import PlatformConfig
+    base = {
+        "channel_access_token": "tok",
+        "channel_secret": "sec",
+        "mention_keywords": ["hermes"],
+        "contacts_file": str(tmp_path / "line_contacts.json"),
+        "public_url": "https://line.example.test",
+    }
+    base.update(extra)
+    return PlatformConfig(enabled=True, extra=base)
+
+
+def _adapter(monkeypatch, tmp_path, **extra):
+    _clear_line_env(monkeypatch)
+    ad = LineAdapter(_cfg(tmp_path, **extra))
+    ad._client = MagicMock()
+    ad._client.loading = AsyncMock()
+    ad._client.mark_read = AsyncMock()
+    ad._client.reply = AsyncMock()
+    ad._client.push = AsyncMock()
+    ad._client.get_user_profile = AsyncMock(return_value=None)
+    ad._client.get_group_member_profile = AsyncMock(return_value=None)
+    ad._client.get_room_member_profile = AsyncMock(return_value=None)
+    ad._client.get_group_profile = AsyncMock(return_value=None)
+    ad._client.get_room_profile = AsyncMock(return_value=None)
+    ad.handle_message = AsyncMock()
+    return ad
+
+
+def _dm_event(text, *, user_id="U1", mid="m1"):
+    return {
+        "type": "message", "replyToken": "rt",
+        "source": {"type": "user", "userId": user_id},
+        "message": {"type": "text", "id": mid, "text": text},
+    }
+
+
+def _group_event(text, *, user_id="U1", group_id="C1", mid="m1"):
+    return {
+        "type": "message", "replyToken": "rt", "timestamp": 1791700000000,
+        "source": {"type": "group", "groupId": group_id, "userId": user_id},
+        "message": {"type": "text", "id": mid, "text": text},
+    }
+
+
+def _room_event(text, *, user_id="U1", room_id="R1", mid="m1"):
+    return {
+        "type": "message", "replyToken": "rt",
+        "source": {"type": "room", "roomId": room_id, "userId": user_id},
+        "message": {"type": "text", "id": mid, "text": text},
+    }
+
+
+async def _deliver(ad, event):
+    await ad._handle_message_event(event)
+    pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()]
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    await asyncio.sleep(0)
+
+
+class _FakeResp:
+    def __init__(self, status=200, payload=None):
+        self.status = status
+        self._payload = payload if payload is not None else {}
+
+    async def json(self, content_type=None):
+        return self._payload
+
+    async def text(self):
+        return json.dumps(self._payload)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakeSession:
+    def __init__(self, status=200, payload=None):
+        self._resp = _FakeResp(status, payload)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    def get(self, url, headers=None):
+        return self._resp
+
+    def post(self, url, headers=None, json=None):
+        return self._resp
+
+
+class _FakeReq:
+    def __init__(self, *, query=None, body=b"", headers=None):
+        self.query = query or {}
+        self.headers = headers or {}
+        self._body = body
+
+    async def read(self):
+        return self._body
+
+
+# ---------------------------------------------------------------------------
+# Staged display names + contacts persistence
+# ---------------------------------------------------------------------------
+
+class TestStagedDisplayNameAndContacts:
+
+    def test_dm_staged_names_and_contacts_reload(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        ad._client.get_user_profile = AsyncMock(return_value={"displayName": "Alice"})
+
+        asyncio.run(_deliver(ad, _dm_event("hello", user_id="U1")))
+        first = ad.handle_message.await_args.args[0]
+        assert first.source.user_name == "U1"
+        assert ad._client.get_user_profile.await_count >= 1
+        assert ad._display_names["U1"] == "Alice"
+
+        asyncio.run(_deliver(ad, _dm_event("again", user_id="U1", mid="m2")))
+        second = ad.handle_message.await_args.args[0]
+        assert second.source.user_name == "Alice|U1"
+
+        asyncio.run(_deliver(ad, _dm_event("third", user_id="U1", mid="m3")))
+        third = ad.handle_message.await_args.args[0]
+        assert third.source.user_name == "Alice"
+
+        contacts = json.loads((tmp_path / "line_contacts.json").read_text(encoding="utf-8"))
+        assert contacts["display_names"]["U1"] == "Alice"
+
+        ad2 = LineAdapter(_cfg(tmp_path))
+        assert ad2._display_names["U1"] == "Alice"
+
+    def test_addressed_group_staged_names(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        ad._client.get_group_member_profile = AsyncMock(return_value={"displayName": "Carol"})
+
+        asyncio.run(_deliver(ad, _group_event("hermes hi", user_id="U1")))
+        first = ad.handle_message.await_args.args[0]
+        assert first.source.user_name == "U1"
+        assert ad._client.get_group_member_profile.await_count >= 1
+
+        asyncio.run(_deliver(ad, _group_event("hermes again", user_id="U1", mid="m2")))
+        assert ad.handle_message.await_args.args[0].source.user_name == "Carol|U1"
+
+        asyncio.run(_deliver(ad, _group_event("hermes third", user_id="U1", mid="m3")))
+        assert ad.handle_message.await_args.args[0].source.user_name == "Carol"
+
+    def test_profile_lookup_failure_logs_http_status(self, monkeypatch, tmp_path, caplog):
+        _clear_line_env(monkeypatch)
+        ad = LineAdapter(_cfg(tmp_path))
+        ad._client = _LineClient("tok")
+        monkeypatch.setattr(
+            _LineClient, "_session",
+            staticmethod(lambda _timeout: _FakeSession(status=403, payload={"message": "forbidden"})),
+        )
+        with caplog.at_level(logging.WARNING, logger=_line.logger.name):
+            asyncio.run(ad._ensure_display_name("Ufail"))
+        assert "403" in caplog.text
+        assert "HTTP" in caplog.text
+        assert "Ufail" not in ad._display_names
+
+
+# ---------------------------------------------------------------------------
+# Webhook verification
+# ---------------------------------------------------------------------------
+
+class TestWebhookVerification:
+
+    def test_get_challenge(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        resp = asyncio.run(ad._handle_webhook_verification(_FakeReq(query={"challenge": "abc123"})))
+        assert resp.status == 200
+        body = json.loads(resp.body.decode() if isinstance(resp.body, (bytes, bytearray)) else resp.text)
+        assert body == {"challenge": "abc123", "statusCode": 1}
+
+    def test_get_without_challenge_ok(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        resp = asyncio.run(ad._handle_webhook_verification(_FakeReq(query={})))
+        assert resp.status == 200
+
+    def test_post_challenge_skips_signature(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        body = json.dumps({"challenge": "post-tok"}).encode()
+        resp = asyncio.run(ad._handle_webhook(_FakeReq(body=body, headers={})))
+        assert resp.status == 200
+        payload = json.loads(resp.body.decode() if isinstance(resp.body, (bytes, bytearray)) else resp.text)
+        assert payload["challenge"] == "post-tok"
+        assert payload["statusCode"] == 1
+
+    def test_connect_registers_get_verification_route(self, monkeypatch, tmp_path):
+        _clear_line_env(monkeypatch)
+        ad = LineAdapter(_cfg(tmp_path))
+        monkeypatch.setattr(ad, "_acquire_platform_lock", lambda *a, **k: True)
+        monkeypatch.setattr(ad, "_wire_plugin_handlers", lambda app: None)
+        monkeypatch.setattr(ad, "_mark_connected", lambda: None)
+        monkeypatch.setattr(_LineClient, "get_bot_user_id", AsyncMock(return_value="Ubot"))
+        captured = {}
+
+        async def fake_bind(adapter, app, *args, **kwargs):
+            captured["app"] = app
+            return MagicMock()
+
+        monkeypatch.setattr("gateway.platforms.shared_ingress.bind_listener", fake_bind)
+        assert asyncio.run(ad.connect()) is True
+        methods = {(route.method, str(route.resource.canonical)) for route in captured["app"].router.routes()}
+        assert ("GET", ad.webhook_path) in methods
+        assert ("POST", ad.webhook_path) in methods
+
+
+# ---------------------------------------------------------------------------
+# 429 / monthly quota → Beeper fallback
+# ---------------------------------------------------------------------------
+
+class TestBeeperQuotaFallback:
+
+    def test_429_push_falls_back_to_beeper(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        ad._client.push = AsyncMock(side_effect=RuntimeError("LINE push 429: monthly limit"))
+        ad._beeper_fallback_script_path = str(tmp_path / "fallback.py")
+        with patch("subprocess.run") as run:
+            run.return_value = SimpleNamespace(returncode=0, stderr="")
+            result = asyncio.run(ad.send("Uchat", "hello"))
+        assert result.success
+        assert result.message_id == "beeper_fallback"
+        run.assert_called_once()
+        args = run.call_args.args[0]
+        assert args[0] == "python3"
+        assert args[1] == str(tmp_path / "fallback.py")
+        assert args[2] == "Uchat"
+        env = run.call_args.kwargs["env"]
+        assert env.get("HERMES_LINE_FALLBACK_BEEPER") == "on"
+
+    def test_non_quota_error_does_not_call_beeper(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        ad._client.push = AsyncMock(side_effect=RuntimeError("LINE push 500: boom"))
+        with patch("subprocess.run") as run:
+            result = asyncio.run(ad.send("Uchat", "hello"))
+        assert not result.success
+        run.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# LINE_SOFT_GATE
+# ---------------------------------------------------------------------------
+
+class TestSoftGate:
+
+    def test_soft_gate_dispatches_unaddressed_group(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path, soft_gate=True)
+        assert ad._soft_gate is True
+        asyncio.run(_deliver(ad, _group_event("dinner at 7")))
+        ad.handle_message.assert_awaited_once()
+        event = ad.handle_message.await_args.args[0]
+        assert event.metadata["line_group_addressed"] is False
+
+    def test_hard_gate_observes_unaddressed_group(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        store = SimpleNamespace(sources=[], rows=[])
+
+        def get_or_create_session(source, **_kw):
+            store.sources.append(source)
+            return SimpleNamespace(session_id="sid", session_key="k", display_name=source.chat_id)
+
+        store.get_or_create_session = get_or_create_session
+        store.append_to_transcript = lambda sid, entry, **kw: store.rows.append((sid, entry))
+        ad.set_session_store(store)
+        asyncio.run(_deliver(ad, _group_event("dinner at 7")))
+        ad.handle_message.assert_not_awaited()
+        assert store.rows
+
+
+# ---------------------------------------------------------------------------
+# LINE_SHOW_THINKING_BLOCKS
+# ---------------------------------------------------------------------------
+
+class TestThinkingBlocks:
+
+    def test_off_strips_think_blocks_from_send_and_cache(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        assert ad._show_thinking_blocks is False
+        rid = ad._cache.register_pending("Uchat")
+        ad._pending_buttons["Uchat"] = rid
+        asyncio.run(ad.send("Uchat", "<think>hidden</think>Visible answer"))
+        assert ad._cache.get(rid).payload == "Visible answer"
+
+    def test_on_keeps_think_blocks(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path, show_thinking_blocks=True)
+        monkeypatch.setenv("LINE_SHOW_THINKING_BLOCKS", "true")
+        ad._show_thinking_blocks = True
+        rid = ad._cache.register_pending("Uchat")
+        ad._pending_buttons["Uchat"] = rid
+        raw = "<think>hidden</think>Visible answer"
+        asyncio.run(ad.send("Uchat", raw))
+        assert ad._cache.get(rid).payload == raw
+
+        ad._pending_buttons.clear()
+        asyncio.run(ad.send("Uother", raw))
+        sent = ad._client.push.call_args.args[1]
+        assert any("hidden" in (m.get("text") or "") for m in sent)
+
+    def test_env_enables_flag(self, monkeypatch, tmp_path):
+        _clear_line_env(monkeypatch)
+        monkeypatch.setenv("LINE_SHOW_THINKING_BLOCKS", "true")
+        ad = LineAdapter(_cfg(tmp_path))
+        assert ad._show_thinking_blocks is True
+
+
+# ---------------------------------------------------------------------------
+# Group / room names + room member names
+# ---------------------------------------------------------------------------
+
+class TestChatAndRoomNames:
+
+    def test_group_name_on_addressed_message(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        ad._client.get_group_profile = AsyncMock(return_value={"groupName": "Team Chat"})
+        asyncio.run(_deliver(ad, _group_event("hermes ping")))
+        event = ad.handle_message.await_args.args[0]
+        assert event.source.chat_name == "Team Chat"
+        assert ad._chat_names["C1"] == "Team Chat"
+
+    def test_room_name_and_member_name(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        ad._client.get_room_profile = AsyncMock(return_value={"name": "Room Nine"})
+        ad._client.get_room_member_profile = AsyncMock(return_value={"displayName": "Rin"})
+        asyncio.run(_deliver(ad, _room_event("hello", user_id="U9", room_id="R9")))
+        first = ad.handle_message.await_args.args[0]
+        assert first.source.chat_name == "Room Nine"
+        assert first.source.user_name == "U9"
+        assert ad._client.get_room_member_profile.await_count >= 1
+        assert ad._display_names["U9"] == "Rin"
+
+        asyncio.run(_deliver(ad, _room_event("again", user_id="U9", room_id="R9", mid="m2")))
+        assert ad.handle_message.await_args.args[0].source.user_name == "Rin|U9"
+
+    def test_get_chat_info_uses_cached_name(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        ad._chat_names["C1"] = "Team Chat"
+        info = asyncio.run(ad.get_chat_info("C1"))
+        assert info["name"] == "Team Chat"
+        assert info["type"] == "group"
+
+
+# ---------------------------------------------------------------------------
+# Session titles
+# ---------------------------------------------------------------------------
+
+class TestSessionTitles:
+
+    def _store(self, display_name="Craw"):
+        db = SimpleNamespace(
+            titles=[],
+            set_auto_title=MagicMock(side_effect=lambda sid, title, source="derived": db.titles.append(title) or True),
+            set_session_title=MagicMock(side_effect=lambda sid, title: db.titles.append(("overwrite", title)) or True),
+            set_auto_title_if_empty=MagicMock(),
+        )
+        entry = SimpleNamespace(session_id="sid-1", session_key="line:C1", display_name=display_name)
+        store = SimpleNamespace(entry=entry, saved=[], _db=db)
+
+        def get_or_create_session(source, **_kw):
+            return entry
+
+        def _save_entry(key, lock_held=False):
+            store.saved.append((key, entry.display_name))
+
+        store.get_or_create_session = get_or_create_session
+        store._save_entry = _save_entry
+        return store
+
+    def test_group_title_from_chat_name(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        store = self._store(display_name="")
+        ad.set_session_store(store)
+        ad._client.get_group_profile = AsyncMock(return_value={"groupName": "Team Chat"})
+        asyncio.run(_deliver(ad, _group_event("hermes hello")))
+        assert store.entry.display_name == "Team Chat"
+        assert store.saved
+        assert "Team Chat" in store._db.titles
+
+    def test_migrates_old_id_title(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        store = self._store(display_name="C1oldid")
+        ad.set_session_store(store)
+        ad._client.get_group_profile = AsyncMock(return_value={"groupName": "Team Chat"})
+        asyncio.run(_deliver(ad, _group_event("hermes hello")))
+        assert store.entry.display_name == "Team Chat"
+        assert store._db.set_session_title.called
+        assert store._db.set_session_title.call_args.args[1] == "Team Chat"
+
+    def test_dm_title_from_display_name(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        store = self._store(display_name="")
+        store.entry.session_key = "line:U1"
+        ad.set_session_store(store)
+        ad._display_names["U1"] = "Alice"
+        asyncio.run(_deliver(ad, _dm_event("hi")))
+        assert "Alice" in store.entry.display_name
+        assert "U1" in store.entry.display_name
+
+
+# ---------------------------------------------------------------------------
+# Media builders
+# ---------------------------------------------------------------------------
+
+class TestMediaBuilders:
+
+    def test_builder_shapes(self):
+        img = _image_message("https://x/a.jpg")
+        assert img == {
+            "type": "image",
+            "originalContentUrl": "https://x/a.jpg",
+            "previewImageUrl": "https://x/a.jpg",
+        }
+        aud = _audio_message("https://x/a.m4a", 1500)
+        assert aud == {"type": "audio", "originalContentUrl": "https://x/a.m4a", "duration": 1500}
+        vid = _video_message("https://x/v.mp4", "https://x/p.png")
+        assert vid == {
+            "type": "video",
+            "originalContentUrl": "https://x/v.mp4",
+            "previewImageUrl": "https://x/p.png",
+        }
+
+    def test_send_image_uses_builder(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        img = tmp_path / "pic.jpg"
+        img.write_bytes(b"\xff\xd8\xff")
+        result = asyncio.run(ad.send_image_file("Uchat", str(img), caption="hi"))
+        assert result.success
+        messages = ad._client.push.call_args.args[1]
+        assert messages[0]["type"] == "image"
+        assert messages[0]["originalContentUrl"].startswith("https://")
+        assert messages[1] == {"type": "text", "text": "hi"}
+
+    def test_send_voice_uses_builder(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        audio = tmp_path / "a.m4a"
+        audio.write_bytes(b"audio")
+        result = asyncio.run(ad.send_voice("Uchat", str(audio), duration_ms=2500))
+        assert result.success
+        msg = ad._client.push.call_args.args[1][0]
+        assert msg["type"] == "audio"
+        assert msg["duration"] == 2500
+
+    def test_send_video_uses_builder(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        video = tmp_path / "v.mp4"
+        video.write_bytes(b"video")
+        result = asyncio.run(ad.send_video("Uchat", str(video)))
+        assert result.success
+        msg = ad._client.push.call_args.args[1][0]
+        assert msg["type"] == "video"
+        assert "previewImageUrl" in msg
+
+
+# ---------------------------------------------------------------------------
+# Reply-state prune / find_pending_for_chat
+# ---------------------------------------------------------------------------
+
+class TestReplyState:
+
+    def test_find_pending_for_chat(self):
+        cache = RequestCache()
+        rid = cache.register_pending("Uchat")
+        assert cache.find_pending_for_chat("Uchat") == rid
+        assert cache.find_pending_for_chat("Uother") is None
+        cache.set_ready(rid, "done")
+        assert cache.find_pending_for_chat("Uchat") is None
+
+    def test_prune_expired_pending_and_ready(self):
+        cache = RequestCache(ttl_seconds=1, pending_ttl_seconds=5)
+        pending = cache.register_pending("Upend")
+        ready = cache.register_pending("Uready")
+        cache.set_ready(ready, "x")
+        cache._entries[pending].created_at = time.time() - 100
+        cache._entries[ready].updated_at = time.time() - 100
+        removed = cache.prune()
+        assert removed == 2
+        assert cache.get(pending) is None
+        assert cache.get(ready) is None
+
+    def test_prune_keeps_fresh_pending(self):
+        cache = RequestCache(ttl_seconds=3600, pending_ttl_seconds=86400)
+        rid = cache.register_pending("Uchat")
+        assert cache.prune() == 0
+        assert cache.get(rid).state is State.PENDING
+
+
+# ---------------------------------------------------------------------------
+# _unfence + silent + mention/postback leftovers
+# ---------------------------------------------------------------------------
+
+class TestUnfenceAndHelpers:
+
+    def test_unfence_drops_fences_keeps_content(self):
+        match = re.search(r"```[a-zA-Z0-9_+-]*\n?(.*?)```", "```py\nprint(1)\n```", re.DOTALL)
+        assert _unfence(match) == "print(1)"
+        assert strip_markdown_preserving_urls("```\ncmd\n```") == "cmd"
+
+    def test_silent_is_dropped(self):
+        assert _text_messages("[SILENT]") == []
+
+    def test_native_mention_addresses_group(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        ad._bot_user_id = "Ubot"
+        event = _group_event("hey")
+        event["message"]["mention"] = {"mentionees": [{"isSelf": True, "userId": "Ubot"}]}
+        asyncio.run(_deliver(ad, event))
+        ad.handle_message.assert_awaited_once()
+        assert ad.handle_message.await_args.args[0].metadata["is_mentioned"] is True
+        assert ad.handle_message.await_args.args[0].metadata["line_group_addressed"] is True
+
+    def test_webhook_destination_fills_bot_user_id(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        ad._bot_user_id = None
+        event = _dm_event("hi")
+        event["destination"] = "Ubotdest"
+        asyncio.run(_deliver(ad, event))
+        assert ad._bot_user_id == "Ubotdest"
+
+    def test_walk_qid_alias(self, monkeypatch, tmp_path):
+        ad = _adapter(monkeypatch, tmp_path)
+        msg = {"quotedMessageId": "mid-9"}
+        assert ad._walk_qid(msg) == "mid-9"
+        assert ad._walk_quoted_message_id(msg) == "mid-9"
