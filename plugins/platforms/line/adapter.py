@@ -1429,17 +1429,25 @@ class LineAdapter(BasePlatformAdapter):
             chat_id, _text_messages(content, keep_thinking=self._show_thinking_blocks),
             force_push=force_push, text=True)
 
-    def _try_beeper_fallback(self, chat_id: str, messages: list[dict[str, Any]], exc: BaseException) -> Optional[SendResult]:
-        """On monthly-quota / 429, retry delivery via the Beeper fallback script."""
+    async def _try_beeper_fallback(self, chat_id: str, messages: list[dict[str, Any]], exc: BaseException) -> Optional[SendResult]:
+        """On monthly-quota / 429, retry delivery via the Beeper fallback script.
+
+        The script runs in a worker thread so the event loop never blocks.
+        Returns ``None`` (caller reports failure) when not applicable or on failure.
+        """
         err = str(exc)
         if "monthly" not in err.lower() and "429" not in err:
             return None
         import subprocess
+        script = self._beeper_fallback_script_path or _DEFAULT_BEEPER_FALLBACK_SCRIPT
+        if not os.path.isfile(script):
+            logger.warning("LINE: Beeper fallback script not found: %s", script)
+            return None
         fallback_env = os.environ.copy()
         fallback_env["HERMES_LINE_FALLBACK_BEEPER"] = "on"
-        script = self._beeper_fallback_script_path or _DEFAULT_BEEPER_FALLBACK_SCRIPT
         try:
-            result = subprocess.run(
+            result = await asyncio.to_thread(
+                subprocess.run,
                 ["python3", script, chat_id, str(messages)],
                 env=fallback_env, capture_output=True, text=True, timeout=30,
             )
@@ -1672,7 +1680,7 @@ class LineAdapter(BasePlatformAdapter):
                     return SendResult(success=False, error=str(exc))
                 if text:
                     logger.error("LINE: push send failed: %s", exc)
-                fallback = self._try_beeper_fallback(chat_id, messages, exc)
+                fallback = await self._try_beeper_fallback(chat_id, messages, exc)
                 if fallback is not None:
                     return fallback
                 return SendResult(success=False, error=str(exc))

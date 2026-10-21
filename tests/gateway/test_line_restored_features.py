@@ -267,6 +267,7 @@ class TestBeeperQuotaFallback:
     def test_429_push_falls_back_to_beeper(self, monkeypatch, tmp_path):
         ad = _adapter(monkeypatch, tmp_path)
         ad._client.push = AsyncMock(side_effect=RuntimeError("LINE push 429: monthly limit"))
+        (tmp_path / "fallback.py").write_text("")
         ad._beeper_fallback_script_path = str(tmp_path / "fallback.py")
         with patch("subprocess.run") as run:
             run.return_value = SimpleNamespace(returncode=0, stderr="")
@@ -288,6 +289,49 @@ class TestBeeperQuotaFallback:
             result = asyncio.run(ad.send("Uchat", "hello"))
         assert not result.success
         run.assert_not_called()
+
+
+    def test_fallback_does_not_block_event_loop(self, monkeypatch, tmp_path):
+        import time as _time
+        ad = _adapter(monkeypatch, tmp_path)
+        ad._client.push = AsyncMock(side_effect=RuntimeError("LINE push 429: monthly limit"))
+        (tmp_path / "fallback.py").write_text("")
+        ad._beeper_fallback_script_path = str(tmp_path / "fallback.py")
+
+        def slow_run(*a, **k):
+            _time.sleep(0.5)
+            return SimpleNamespace(returncode=0, stderr="")
+
+        ticks = []
+
+        async def ticker():
+            for _ in range(20):
+                ticks.append(_time.monotonic())
+                await asyncio.sleep(0.02)
+
+        async def main():
+            t = asyncio.create_task(ticker())
+            res = await ad.send("Uchat", "hello")
+            await t
+            return res
+
+        with patch("subprocess.run", side_effect=slow_run):
+            result = asyncio.run(main())
+        assert result.success and result.message_id == "beeper_fallback"
+        # With a blocking call the ticker would stall ~0.5s; it must keep ticking.
+        gaps = [b - a for a, b in zip(ticks, ticks[1:])]
+        assert len(ticks) == 20 and max(gaps) < 0.3
+
+    def test_missing_script_logs_warning_and_fails(self, monkeypatch, tmp_path, caplog):
+        import logging
+        ad = _adapter(monkeypatch, tmp_path)
+        ad._client.push = AsyncMock(side_effect=RuntimeError("LINE push 429: monthly limit"))
+        ad._beeper_fallback_script_path = str(tmp_path / "missing.py")
+        with patch("subprocess.run") as run, caplog.at_level(logging.WARNING):
+            result = asyncio.run(ad.send("Uchat", "hello"))
+        assert not result.success
+        run.assert_not_called()
+        assert "fallback script not found" in caplog.text
 
 
 # ---------------------------------------------------------------------------
