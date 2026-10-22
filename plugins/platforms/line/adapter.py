@@ -551,8 +551,44 @@ def _parse_chat_map(raw: Any) -> Dict[str, str]:
     return {str(k).strip(): str(v).strip() for k, v in raw.items() if str(k).strip() and str(v).strip()}
 
 
+# Line-leading blockquote (">", nested, optional space) and list markers. LINE drops
+# "> " from a webhook echo; strip_markdown keeps ">" and turns "- " into "• ".
+_ECHO_QUOTE_RE = re.compile(r"^[ \t]*>[ \t]?")
+_ECHO_BULLET_RE = re.compile(r"^[ \t]*(?:[-*+•・]|[0-9]+[.)])[ \t]+")
+
+
+def _strip_echo_line_markers(line: str) -> str:
+    """Drop line-leading quote and bullet markers, including nested quotes."""
+    previous = None
+    while line != previous:
+        previous = line
+        line = _ECHO_QUOTE_RE.sub("", line, count=1)
+        line = _ECHO_BULLET_RE.sub("", line, count=1)
+    return line
+
+
 def _normalize_echo_text(text: str) -> str:
-    return re.sub(r"\s+", " ", strip_markdown_preserving_urls(text or "")).strip().lower()
+    """Hash key for a Beeper send and the webhook echo of that send.
+
+    Markers are removed per line before the whitespace collapse so both sides
+    match after LINE strips quotes or bullets.
+    """
+    stripped = strip_markdown_preserving_urls(text or "")
+    cleaned = "\n".join(_strip_echo_line_markers(line) for line in stripped.splitlines())
+    return re.sub(r"\s+", " ", cleaned).strip().lower()
+
+
+def _beeper_owner_user_id(extra: dict) -> str:
+    """LINE user id of the account Beeper posts as, or "" when it is unknown."""
+    raw = extra.get("fallback_beeper_owner_user_id")
+    if raw is not None and str(raw).strip():
+        return str(raw).strip()
+    home = extra.get("home_channel")
+    if isinstance(home, dict):
+        uid = home.get("user_id")
+        if uid is not None and str(uid).strip():
+            return str(uid).strip()
+    return ""
 
 
 def _messages_plain_text(messages: list[dict[str, Any]]) -> str:
@@ -693,6 +729,9 @@ class LineAdapter(BasePlatformAdapter):
             extra.get("fallback_beeper_header", ""), extra)
         self._beeper_fallback_footer = self._render_fallback_template(
             extra.get("fallback_beeper_footer", ""), extra)
+        # Explicit owner id wins; else home_channel.user_id (extra or typed field). Unknown → marker check no-ops.
+        self._beeper_owner_user_id = _beeper_owner_user_id(extra) or str(
+            getattr(getattr(config, "home_channel", None), "user_id", None) or "").strip()
         self._fallback_echo_ttl = _coerce(
             float, env_or("HERMES_LINE_FALLBACK_ECHO_TTL_SECONDS", "fallback_echo_ttl_seconds",
                           BEEPER_FALLBACK_ECHO_TTL_SECONDS), float(BEEPER_FALLBACK_ECHO_TTL_SECONDS))
@@ -1128,6 +1167,9 @@ class LineAdapter(BasePlatformAdapter):
         Uses bridged display name for attribution. Does NOT mark read — unread dot
         stays as a "will Luman respond?" signal. Does NOT dispatch to LLM.
         """
+        if self._is_owner_marker_echo(user_id, text):
+            logger.info("LINE: not observing owner-marker echo of Beeper fallback in %s", chat_id)
+            return
         if self._is_fallback_echo(chat_id, text):
             logger.info("LINE: not observing echo of Beeper fallback send in %s", chat_id)
             return
@@ -1334,6 +1376,11 @@ class LineAdapter(BasePlatformAdapter):
         source = event.get("source") or {}
         chat_id, chat_type = _resolve_chat(source)
         user_id = source.get("userId", "") or chat_id
+        # Header/footer survives a restart: the hash cache is memory-only. Checked
+        # before the hash guard, and only for the owner's own text messages.
+        if msg_type == "text" and self._is_owner_marker_echo(user_id, msg.get("text", "") or ""):
+            logger.info("LINE: dropping owner-marker echo of Beeper fallback in %s", chat_id)
+            return
         # Drop our own Beeper-fallback sends coming back through the webhook (they are
         # posted from Evan's account, so the bot-user-id check cannot catch them).
         echo_text = (msg.get("text", "") or "") if msg_type == "text" else (f"[{msg_type}]" if msg_type else "")
@@ -1567,6 +1614,23 @@ class LineAdapter(BasePlatformAdapter):
             digest = hashlib.sha1(norm.encode("utf-8")).hexdigest()
             self._fallback_sent[(chat_id, digest)] = (now, norm, beeper_message_id)
         self._fallback_send_times.setdefault(chat_id, []).append(now)
+
+    def _is_owner_marker_echo(self, user_id: str, text: str) -> bool:
+        """True when the owner sent text that still wears the Beeper header or footer.
+
+        Empty header/footer and an unknown owner id never match.
+        """
+        owner = self._beeper_owner_user_id
+        if not owner or str(user_id or "").strip() != owner:
+            return False
+        trimmed = (text or "").strip()
+        if not trimmed:
+            return False
+        header = (self._beeper_fallback_header or "").strip()
+        footer = (self._beeper_fallback_footer or "").strip()
+        if header and trimmed.startswith(header):
+            return True
+        return bool(footer and trimmed.endswith(footer))
 
     def _is_fallback_echo(self, chat_id: str, text: str) -> bool:
         """True when ``text`` matches something we sent via Beeper in this chat within the TTL."""
