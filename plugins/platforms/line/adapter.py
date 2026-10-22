@@ -687,6 +687,12 @@ class LineAdapter(BasePlatformAdapter):
         # Echo guard: (chat_id, sha1(normalized text)) → (sent_at, normalized text, Beeper message id).
         self._fallback_sent: Dict[Tuple[str, str], Tuple[float, str, Optional[str]]] = {}
         self._fallback_send_times: Dict[str, List[float]] = {}  # chat_id → send timestamps (rate cap)
+        # Attribution for Beeper-fallback sends (they post from the owner's own LINE account).
+        # Templates support {agent_name} / {owner}; empty string disables each part (neutral default).
+        self._beeper_fallback_header = self._render_fallback_template(
+            extra.get("fallback_beeper_header", ""), extra)
+        self._beeper_fallback_footer = self._render_fallback_template(
+            extra.get("fallback_beeper_footer", ""), extra)
         self._fallback_echo_ttl = _coerce(
             float, env_or("HERMES_LINE_FALLBACK_ECHO_TTL_SECONDS", "fallback_echo_ttl_seconds",
                           BEEPER_FALLBACK_ECHO_TTL_SECONDS), float(BEEPER_FALLBACK_ECHO_TTL_SECONDS))
@@ -1576,6 +1582,27 @@ class LineAdapter(BasePlatformAdapter):
         return len(norm) >= 20 and any(
             cid == chat_id and norm in sent for (cid, _), (_, sent, _) in self._fallback_sent.items())
 
+    @staticmethod
+    def _render_fallback_template(template: Any, extra: dict) -> str:
+        if not template:
+            return ""
+        values = {"agent_name": str(extra.get("fallback_beeper_agent_name") or "Hermes"),
+                  "owner": str(extra.get("fallback_beeper_owner") or "")}
+        try:
+            return str(template).format_map(values)
+        except (KeyError, ValueError, IndexError):
+            logger.warning("LINE: invalid Beeper fallback header/footer template; using it verbatim")
+            return str(template)
+
+    def _decorate_fallback_text(self, text: str) -> str:
+        """Wrap the joined fallback text: header once at the start, footer once at the end."""
+        header, footer = self._beeper_fallback_header, self._beeper_fallback_footer
+        if header and not text.startswith(header.strip()):
+            text = f"{header}\n{text}"
+        if footer and not text.rstrip().endswith(footer.strip()):
+            text = f"{text}\n\n{footer}"
+        return text
+
     async def _beeper_post(self, url: str, token: str, body: dict[str, Any]) -> tuple[int, str]:
         """POST JSON to the Beeper Client API → ``(status, response text)``."""
         async with _LineClient._session(30.0) as session:
@@ -1607,6 +1634,7 @@ class LineAdapter(BasePlatformAdapter):
         text = text.strip()
         if not text or text == "[SILENT]":
             return SendResult(success=True, message_id=None)
+        text = self._decorate_fallback_text(text)
         recent = self._recent_fallback_sends(chat_id)
         if len(recent) >= BEEPER_FALLBACK_MAX_PER_WINDOW:
             logger.warning(
