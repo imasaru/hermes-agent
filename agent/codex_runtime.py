@@ -959,7 +959,7 @@ class _CodexResponseAssembler:
     def _pending_function_key(self, item_id: str, output_index: Any) -> str | None:
         if item_id in self.pending_function_calls:
             return item_id
-        # Copilot rotates opaque item IDs between SSE events. The response-local
+        # Some Responses backends rotate opaque item IDs between SSE events. The response-local
         # output_index still identifies the call, including index zero.
         if output_index is not None:
             return next((key for key, pending in self.pending_function_calls.items()
@@ -1101,10 +1101,17 @@ class _CodexResponseAssembler:
         # Successful completion orders all output, even when no calls remain pending.
         # Done items stay authoritative; only successful streams settle missing done events.
         output: list[Any] = self._settled_output() if self.saw_response_completed else list(self.output_items)
-        # With only plain text deltas (no tool calls), synthesize one message item.
-        if not output and self.text_deltas and not self.has_tool_calls:
+        # Plain text deltas with no answer message item (the backend never sent its done event): synthesize one,
+        # also beside tool calls and commentary items, or the text said around a call is dropped from the turn
+        # and never shown (#143893). Commentary/analysis deltas never reach text_deltas.
+        if self.text_deltas and not any(
+                _event_field(item, "type", "") == "message" and _message_phase(item) not in ("commentary", "analysis")
+                for item in output):
             content = [SimpleNamespace(type="output_text", text="".join(self.text_deltas))]
-            output = [SimpleNamespace(type="message", role="assistant", status="completed", content=content)]
+            message = SimpleNamespace(type="message", role="assistant", status="completed", content=content)
+            first_call = next((i for i, item in enumerate(output)
+                               if "function_call" in str(_event_field(item, "type", ""))), len(output))
+            output.insert(first_call, message)
         # No terminal frame AND no usable content = truncated / rejected stream.
         if not self.saw_terminal and not output:
             raise RuntimeError("Codex Responses stream did not emit a terminal response")
