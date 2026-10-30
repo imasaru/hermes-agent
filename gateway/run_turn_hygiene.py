@@ -90,6 +90,16 @@ class GatewayTurnHygieneMixin:
         hs.failure_cooldown_seconds = _knob(
             "hygiene_failure_cooldown_seconds", hs.failure_cooldown_seconds, float, allow_zero=True,
         )
+        _idle_enabled_raw = _comp_cfg.get("idle_precompress_enabled", False)
+        hs.idle_precompress_enabled = str(_idle_enabled_raw).lower() in {"true", "1", "yes"}
+        hs.idle_precompress_delay_seconds = _knob(
+            "idle_precompress_delay_seconds", hs.idle_precompress_delay_seconds, float,
+        )
+        hs.idle_precompress_soft_ratio = _knob(
+            "idle_precompress_soft_ratio", hs.idle_precompress_soft_ratio, float,
+        )
+        if not (0 < hs.idle_precompress_soft_ratio <= 1):
+            hs.idle_precompress_soft_ratio = 0.65
 
     async def _hmwa_hygiene_settings(self, source, session_key):
         """Resolve model/provider/context-length + hygiene knobs (fail-soft: errors keep defaults).
@@ -152,6 +162,136 @@ class GatewayTurnHygieneMixin:
         except Exception:
             pass
         return hs
+
+    def _idle_precompress_config(self):
+        """Return (enabled, delay_seconds, soft_ratio) for idle pre-compression (fail-soft: defaults)."""
+        try:
+            from gateway.run import _load_gateway_config
+            hs = self._HygieneSettings(
+                model="anthropic/claude-sonnet-4.6", threshold_pct=0.85, compression_enabled=True,
+                hard_msg_limit=5000, timeout_seconds=30.0, total_ceiling_seconds=600.0,
+                max_turn_hold_seconds=10.0, failure_cooldown_seconds=300.0, config_context_length=None,
+                provider=None, base_url=None, api_key=None, data={},
+            )
+            hs.data = _load_gateway_config()
+            if hs.data:
+                self._hmwa_hygiene_read_config(hs, hs.data)
+            return hs.idle_precompress_enabled, hs.idle_precompress_delay_seconds, hs.idle_precompress_soft_ratio
+        except Exception:
+            return False, 45.0, 0.65
+
+    def _idle_precompress_schedule(
+        self, session_key, source, session_entry, *, run_generation=None, event=None,
+    ) -> None:
+        """Schedule a soft-threshold idle precompress once a session goes quiet.
+
+        Fire-and-forget: a task sleeps the configured delay, then runs the existing detached hygiene
+        path at the reduced (soft) thresholds. A fresh inbound cancels this timer. The turn path
+        never awaits the compression."""
+        enabled, delay_seconds, soft_ratio = self._idle_precompress_config()
+        if not enabled or not session_key:
+            return
+        timers = getattr(self, "_idle_precompress_timers", None)
+        if timers is None:
+            timers = {}
+            self._idle_precompress_timers = timers
+        # A new inbound supersedes any pending timer for this session.
+        pending = timers.pop(session_key, None)
+        if pending is not None:
+            pending.cancel()
+        _ctx = {"session_key": session_key, "source": source, "session_entry": session_entry,
+                "run_generation": run_generation, "event": event, "soft_ratio": soft_ratio}
+
+        async def _run() -> None:
+            try:
+                await asyncio.sleep(delay_seconds)
+                await self._idle_precompress_fire(
+                    _ctx["session_key"], _ctx["source"], _ctx["session_entry"], _ctx["soft_ratio"],
+                    _ctx["run_generation"], event=_ctx["event"],
+                )
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.info(
+                    "Session hygiene (idle precompress): timer for %s failed",
+                    _ctx["session_key"], exc_info=True,
+                )
+
+        timers[session_key] = asyncio.create_task(_run())
+
+    def _idle_precompress_cancel(self, session_key: str) -> None:
+        """Cancel a pending idle precompress timer for a session (does not touch an in-flight compression)."""
+        if not session_key:
+            return
+        timers = getattr(self, "_idle_precompress_timers", None)
+        if not timers:
+            return
+        pending = timers.pop(session_key, None)
+        if pending is not None:
+            pending.cancel()
+
+    async def _idle_precompress_fire(
+        self, session_key, source, session_entry, soft_ratio, run_generation, *, event=None,
+    ) -> None:
+        """Fire the idle precompress: skip while a turn is running or this session is already
+        precompressing, else run the detached hygiene path at soft (reduced) thresholds. Fail-soft."""
+        if session_key in getattr(self, "_running_agents", set()):
+            return
+        inflight = getattr(self, "_idle_precompress_inflight", None)
+        if inflight is None:
+            inflight = set()
+            self._idle_precompress_inflight = inflight
+        if session_key in inflight:
+            return
+        # Load the transcript snapshot; estimate at the soft thresholds. _hmwa_hygiene_plan also
+        # applies the failure cooldown + in-flight DB lock checks, so a busy session is skipped.
+        try:
+            history = await self.session_store.load_transcript(session_entry.session_id)
+        except Exception:
+            logger.info(
+                "Session hygiene (idle precompress): could not load history for %s — skipping",
+                session_entry.session_id, exc_info=True,
+            )
+            return
+        hs = await self._hmwa_hygiene_settings(source, session_key)
+        if not hs.compression_enabled:
+            return
+        # Soft thresholds: fire at soft_ratio * the hard trigger (token % and hard message limit).
+        scaled_hs = dataclasses.replace(
+            hs,
+            threshold_pct=min(1.0, soft_ratio * hs.threshold_pct),
+            hard_msg_limit=soft_ratio * hs.hard_msg_limit,
+        )
+        plan = await self._hmwa_hygiene_plan(scaled_hs, history, session_entry, session_key)
+        if not plan.needs_compress:
+            return
+        # Enter the in-process guard, run the existing detached path end to end, and drop it in
+        # finally. detached_attempt adopts only when the transcript is unchanged since this snapshot.
+        inflight.add(session_key)
+        try:
+            attempt = self._HygieneAttempt(
+                agent=None,
+                meta=self._event_thread_metadata(event, source) if event is not None else None,
+                history=history,
+            )
+            _hyg_model, _hyg_runtime = self._resolve_session_agent_runtime(
+                source=source, session_key=session_key,
+                user_config=hs.data if isinstance(hs.data, dict) else None,
+            )
+            _hyg_msgs = [m for m in history if m.get("role") in {"user", "assistant", "tool"}]
+            if len(_hyg_msgs) >= 4:
+                await self._hmwa_hygiene_detached_attempt(
+                    attempt, scaled_hs, plan, history, _hyg_msgs,
+                    _hyg_model, _hyg_runtime, source, session_entry, session_key,
+                    _quick_key=session_key, run_generation=run_generation,
+                )
+        except Exception:
+            logger.info(
+                "Session hygiene (idle precompress): compression attempt failed for %s",
+                session_entry.session_id, exc_info=True,
+            )
+        finally:
+            inflight.discard(session_key)
 
     async def _hmwa_hygiene_plan(self, hs, history, session_entry, session_key):
         """Decide whether hygiene compression fires this turn (token/message thresholds, DB-backed

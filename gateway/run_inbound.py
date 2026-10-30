@@ -1238,6 +1238,8 @@ class GatewayInboundMixin(GatewayInboundHooksMixin, GatewayPluginInjectionMixin)
             return _paused_notice
 
         _quick_key = self._session_key_for_source(source)
+        # A fresh inbound supersedes any pending idle precompress timer for this session.
+        self._idle_precompress_cancel(_quick_key)
         _reply = None if is_internal else await self._hm_pending_reply_intercepts(event, source, _quick_key)
         if _reply is not None:
             return _reply

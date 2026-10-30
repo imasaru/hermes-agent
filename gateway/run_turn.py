@@ -330,10 +330,16 @@ class GatewayTurnMixin(GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, Gateway
                 hidden_reasoning_incomplete=hidden_reasoning_incomplete,
                 is_context_overflow_failure=is_context_overflow_failure,
             )
-            return await self._hmwa_deliver_turn_response(
+            _delivered = await self._hmwa_deliver_turn_response(
                 event, source, session_entry, session_key, run_generation,
                 agent_result, agent_messages, response, _footer_line, _intentional_silence,
             )
+            # The reply is out; schedule a soft-threshold idle precompress for when this session
+            # goes quiet. Fire-and-forget — the timer never awaits the compression from the turn.
+            self._idle_precompress_schedule(
+                _quick_key, source, session_entry, run_generation=run_generation, event=event,
+            )
+            return _delivered
 
         except Exception as e:
             return await self._hmwa_agent_error_reply(e, event, source, session_entry, session_key, prepared)
