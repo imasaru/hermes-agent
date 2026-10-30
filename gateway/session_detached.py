@@ -59,9 +59,11 @@ def detach(authority, live, session_id) -> None:
         return
     from gateway.session_identity import replace_source
     from gateway.session_local_recovery import local_adapter
-    local_adapter(authority)  # its delivery; a messaging-only gateway has none yet
+    adapter = local_adapter(authority)  # its delivery; a messaging-only gateway has none yet
     live.route = detached_key(live.route, session_id)
-    live.source = replace_source(live.source, detached_route=live.route)
+    # No reply anchor: its replies reach the apps, and a background result's event is this very source.
+    live.source = replace_source(live.source, detached_route=live.route, message_id=None)
+    adapter.register_source(live.source)  # what admits its background results (``authorize_source``)
 
 
 def lane_source(source):
@@ -142,7 +144,15 @@ def watch_routes(runner, store) -> None:
             return
 
         def name():
-            authority.name_lane(route, authority.logical_owner(session_id), origin)
+            # Writers announce outside the store lock, so announcements can land out of order: one
+            # the store has since moved past (a worker's /resume overtaken by a /new) would hand the
+            # chat back a conversation it left; the newer write announces itself. Compared by logical
+            # owner: a compression repoint since (unannounced) is still the same conversation.
+            current = store.lookup_by_session_key(route)
+            owner = authority.logical_owner(session_id)
+            if current is None or authority.logical_owner(current.session_id) != owner:
+                return
+            authority.name_lane(route, owner, origin)
         try:
             on_loop = asyncio.get_running_loop() is loop
         except RuntimeError:
@@ -172,6 +182,100 @@ def recover_detached_sessions(authority, pending):
             authority._schedule(SessionRef(authority.profile_id, session_id))
             scheduled.append(session_id)
     return scheduled
+
+
+def detached_live(authority, route):
+    """``(ref, live)`` of the conversation still live on detached key *route*, else None."""
+    from gateway.session_contract import SessionRef
+    session_id = detached_session_id(route)
+    live = authority.sessions.get(session_id) if session_id else None
+    if live is None or live.route != route:
+        return None
+    return SessionRef(authority.profile_id, session_id), live
+
+
+def own_detached_key(key, session_id) -> bool:
+    """*key* is *session_id*'s own detached key (the route it was on while its chat was elsewhere)."""
+    return isinstance(key, str) and detached_session_id(key) == session_id
+
+
+async def follow_detached_pin(runner, evt):
+    """*evt* (a background result) on its pinned conversation's detached key, else *evt* itself.
+
+    The chat's turn on a conversation started it, and the chat has moved on since, but the
+    conversation is still open: the app used it after the chat's ``/new`` (a row the ``/new`` left
+    ended stays a boundary, and its result is dropped once). The result lands in that conversation,
+    for its app viewers, never in the chat's current one, and is never refused there on every retry
+    (#141562). A conversation not mounted (a restart) mounts off the chat first."""
+    key = str(evt.get('session_key') or '')
+    pinned = str(evt.get('parent_session_id') or '').strip()
+    from gateway.session_authorities import all_authorities
+    if not key or not all_authorities(runner):
+        return evt
+    if (detached := detached_session_id(key)) is not None:
+        return _follow_detached_key(runner, evt, key, detached)
+    if not pinned:
+        return evt
+    store = runner.session_store
+    authority = _route_authority(runner, store, key)
+    entry = store.lookup_by_session_key(key) if authority is not None else None
+    if authority is None or entry is None:
+        return evt
+    verdict, _owner, target = await runner._classify_completion_owner(pinned, key)
+    session_id = authority.logical_owner(target) if verdict == 'deliver' else None
+    if session_id is None or session_id == authority.logical_owner(entry.session_id):
+        return evt
+    row = authority.db.get_session(target)
+    if row is None or row.get('ended_at'):
+        return evt
+    live = _mounted(authority, session_id)
+    if live is None or live.route != detached_key(key, session_id):
+        return evt
+    return {**evt, 'session_key': live.route}
+
+
+def _follow_detached_key(runner, evt, key, session_id):
+    """A result of a turn that ran on detached *key*: on the chat's route once the chat names the
+    conversation again (its ``/resume``), as that conversation's own result there."""
+    authority = _route_authority(runner, runner.session_store, key)
+    live = _mounted(authority, session_id) if authority is not None else None
+    if live is None or live.route == key:
+        return evt
+    return {**evt, 'session_key': live.route}
+
+
+def _mounted(authority, session_id):
+    """*session_id*'s live session, mounted as its route would after a restart (off the chat when the
+    chat names another conversation); None when it cannot be mounted now."""
+    if session_id not in authority.sessions:
+        from gateway.session_authorities import owner_scope
+        from gateway.session_route_recovery import restore_routed_session
+        from hermes_state_runtime import RuntimeStoreError
+        try:
+            with owner_scope(authority):
+                restore_routed_session(authority, session_id)
+        except RuntimeStoreError:  # draining: the drain retries it
+            return None
+    return authority.sessions.get(session_id)
+
+
+def detached_live_source(runner, key):
+    """The source of the conversation still live on detached key *key*, else None. The key's
+    namespace names the owning profile: this runs before any profile scope is bound
+    (``_completion_event_scope`` derives the scope from it)."""
+    authority = _route_authority(runner, runner.session_store, key) if detached_session_id(key) else None
+    found = detached_live(authority, key) if authority is not None else None
+    return found[1].source if found is not None else None
+
+
+def route_entry(authority, route):
+    """The routing entry *route* names: the store's, or a detached key's live conversation (a
+    background result it started finds it there, never on the chat's route)."""
+    store = authority.runner.session_store
+    entry = store.lookup_by_session_key(route)
+    if entry is None and (found := detached_live(authority, route)) is not None:
+        return detached_entry(store, found[1].source)
+    return entry
 
 
 def detached_entry(store, source):
