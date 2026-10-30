@@ -1397,6 +1397,11 @@ class LineAdapter(BasePlatformAdapter):
         if chat_type == "group":
             self._last_group_chat_id = chat_id
         addressed = True
+        # Whether the adapter positively determined the bot was addressed: True (mentioned /
+        # wake word / quote), False (not addressed, dispatched under the soft gate), or None
+        # (undeterminable — continuation-only group chatter, a room, or a DM). Carried on the
+        # event so a bare silence marker is not dropped when a reply was actually expected.
+        reply_expected: Optional[bool] = None
         # Groups stay quiet unless the bot is mentioned, a wake word matches,
         # the message quotes the bot, the chat is inside the continuation window,
         # or LINE_SOFT_GATE is on (always dispatch, LLM decides).
@@ -1405,10 +1410,13 @@ class LineAdapter(BasePlatformAdapter):
                 logger.info("LINE: group message addressed in %s from %s", chat_id, user_id)
                 self._mark_chat_addressed(chat_id)
                 addressed = True
+                reply_expected = True
             elif self._soft_gate:
                 addressed = False
+                reply_expected = False
             elif self._is_in_continuation_window(chat_id):
                 addressed = True
+                # Undeterminable: not mentioned, but inside a live conversation.
             else:
                 # Observe non-addressed group messages for full conversation context.
                 # Append to transcript with attribution; do NOT mark read (unread dot
@@ -1475,6 +1483,7 @@ class LineAdapter(BasePlatformAdapter):
             await self.handle_message(MessageEvent(
                 text=text, message_type=_LINE_MESSAGE_TYPES.get(msg_type, MessageType.TEXT), source=source_obj,
                 raw_message=event, message_id=message_id, media_urls=media_urls, media_types=media_types,
+                reply_expected=reply_expected,
                 metadata={
                     "is_mentioned": is_mentioned,
                     "keyword_matched": kw_match,
