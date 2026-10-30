@@ -4126,6 +4126,9 @@ class GatewayRunner(
         base_url: Optional[str]
         api_key: Optional[str]
         data: Any
+        idle_precompress_enabled: bool = False
+        idle_precompress_delay_seconds: float = 45.0
+        idle_precompress_soft_ratio: float = 0.65
 
     @dataclasses.dataclass
     class _HygieneAttempt:
