@@ -448,6 +448,8 @@ def recover_session_inputs(db, *, epoch: int) -> int:
     """Never replay started work. Live worker adoption is a separate explicit operation."""
     def write(conn):
         _epoch(conn, epoch)
+        from hermes_state_runtime_workers import retire_stale_children
+        retire_stale_children(conn, epoch)
         conn.execute("UPDATE worker_executions SET status='unknown' WHERE status IN ('registered','running') AND owner_epoch!=?", (epoch,))
         # A steer handed to a lost claim may or may not have reached its agent: never replayed.
         conn.execute("UPDATE session_admissions SET outcome='interrupted' WHERE status='terminal' AND outcome=? "
@@ -897,13 +899,13 @@ def _worker_usage(db, conn, session_id, payload, *, auxiliary=False):
         # The managed worker's platform is the policy label (gui), not the in-process
         # agent surface (desktop). Stamp the same created_surface the insert uses.
         from gateway.session_policy import created_surface
+        from hermes_state_compression import _UNSET_CREATED_SQL, stamp_compression_ancestors
         surfaced = created_surface(source)
         if surfaced:
             conn.execute(
-                "UPDATE sessions SET created_source=? WHERE id=? "
-                "AND (created_source IS NULL OR created_source = 'unknown')",
+                "UPDATE sessions SET created_source=? WHERE id=? AND "
+                + _UNSET_CREATED_SQL.format(col="created_source"),
                 (surfaced, session_id))
-            from hermes_state_compression import stamp_compression_ancestors
             stamp_compression_ancestors(conn, session_id)
     return {'value': None}
 
