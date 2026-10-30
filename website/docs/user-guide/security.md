@@ -46,6 +46,7 @@ The full set of keys:
 |---|---|---|
 | `mode` | `smart` | Approval policy for dangerous shell commands — see the table below. |
 | `timeout` | `300` | Seconds Hermes waits for an approval reply before timing out. |
+| `discord_prompt_timeout` | `300` | Seconds Discord's interactive buttons (approvals, clarify, update and slash-command prompts) stay clickable; minimum 30. See [Discord](./messaging/discord.md). |
 | `cron_mode` | `deny` | How [cron jobs](./features/cron.md) behave headlessly when they trigger a dangerous-command prompt. `deny` blocks the command (the agent must find another path); `approve` auto-approves everything in cron context. |
 | `single_query_mode` | `deny` | How one-shot [`hermes chat -q`](./cli.md) sessions behave when they trigger a dangerous-command prompt. A `-q` session runs a single turn and exits with no user waiting to answer prompts; `deny` blocks the command (the agent must find another path), `approve` auto-approves everything in single-query context. Mirrors `cron_mode`. |
 | `unattended_mode` | `deny` | How sessions on unattended programmatic platforms (webhook, msgraph_webhook, api_server) behave when they trigger a dangerous-command prompt. These surfaces have no human who can answer `/approve`, so instead of blocking for the full approval timeout, `deny` blocks the command instantly (the agent must find another path) and `approve` auto-approves everything in unattended context. Exception: an api_server session whose client can answer the card (`/v1/runs` and streaming chat completions, via `POST /v1/runs/{id}/approval`) still gets the approval request. Mirrors `cron_mode`. |
@@ -809,7 +810,11 @@ not stop every route to a private host. With it `false`:
 | `terminal` (`curl http://localhost`, ...) | **Opens**: no URL guard |
 
 Cloud-metadata endpoints are refused on every row except `terminal`, sidecar and
-local Chromium included. To keep the agent's browser off private hosts while a cloud provider is
+local Chromium included: a metadata URL written in `browser_exec` code, in a raw CDP call's
+params, or in a script it injects is refused before the browser sees it. The check reads the URLs
+the agent writes; it does not watch the browser afterwards, so a public page that redirects to, or
+fetches from, a metadata address is not stopped by it. On a cloud VM, block the metadata service at
+the network too (IMDSv2 with hop limit 1, a firewall rule). To keep the agent's browser off private hosts while a cloud provider is
 configured, set `browser.auto_local_for_private_urls: false`; that matters most on
 hosted installs (Docker, a VPS), where the sidecar sees the host's own loopback
 services and its LAN.
