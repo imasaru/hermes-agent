@@ -223,16 +223,27 @@ def is_machinery_display_kind(display_kind: Any) -> bool:
     return display_kind in MACHINERY_DISPLAY_KINDS
 
 
-def silence_allowed(display_kind: Any, reply_expected: Optional[bool] = None) -> bool:
+def silence_allowed(
+    display_kind: Any, reply_expected: Optional[bool] = None, *,
+    allow_silence: Optional[bool] = None, agent_result: Optional[dict] = None,
+) -> bool:
     """Whether a successful bare silence marker may remain silent for this turn.
 
     Unknown addressing (reply_expected=None) means a reply IS needed, so silence is
     rejected and the human turn gets its visible fallback. Silence is allowed only for
     machinery display kinds, or when the adapter explicitly determined the message was
-    not addressed to the bot (reply_expected=False). A positive "addressed" verdict
+    not addressed to the bot (reply_expected=False); a positive "addressed" verdict
     (reply_expected=True, e.g. an @mention) always requires a reply.
+
+    A room opt-in (allow_silence=True) additionally permits silence when the result is
+    healthy and completed: not failed, partial, interrupted or errored, and not marked
+    incomplete (``completed`` is not False).
     """
-    return is_machinery_display_kind(display_kind) or reply_expected is False
+    if is_machinery_display_kind(display_kind) or reply_expected is False:
+        return True
+    return (allow_silence is True and isinstance(agent_result, dict)
+            and not any(agent_result.get(k) for k in ("failed", "partial", "interrupted", "error"))
+            and agent_result.get("completed") is not False)
 
 
 def reply_expected_metadata(reply_expected: Optional[bool]) -> dict:
