@@ -21,6 +21,7 @@ import contextlib
 import enum
 import hashlib
 import hmac
+import importlib.util
 import json
 import logging
 import mimetypes
@@ -54,7 +55,17 @@ from gateway.config import Platform
 try:  # packaged (production) context uses relative import; standalone import (tests) uses absolute
     from .reply_dedup import ReplyDeduplicator, signature
 except ImportError:  # pragma: no cover - test-only import path
-    from reply_dedup import ReplyDeduplicator, signature
+    # The test loader (tests/gateway/_plugin_adapter_loader.py) imports adapter.py as a
+    # standalone module with no parent package, so the relative import above and a bare
+    # top-level ``from reply_dedup import ...`` both fail. Load reply_dedup.py from this
+    # file's directory by path, registered under a unique module name so it can't collide.
+    _reply_dedup_spec = importlib.util.spec_from_file_location(
+        "hermes_line_reply_dedup", Path(__file__).with_name("reply_dedup.py"))
+    _reply_dedup = importlib.util.module_from_spec(_reply_dedup_spec)
+    sys.modules["hermes_line_reply_dedup"] = _reply_dedup
+    _reply_dedup_spec.loader.exec_module(_reply_dedup)
+    ReplyDeduplicator = _reply_dedup.ReplyDeduplicator
+    signature = _reply_dedup.signature
 
 logger = logging.getLogger(__name__)
 

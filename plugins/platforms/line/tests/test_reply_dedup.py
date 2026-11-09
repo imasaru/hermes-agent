@@ -14,9 +14,23 @@ Covers the four required behaviors:
 """
 
 import asyncio
+import importlib.util
+import sys
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
+
+# Load the live line modules by file path (mirrors tests/gateway/_plugin_adapter_loader.py)
+# so this test runs without the line dir on PYTHONPATH. A bare top-level ``from reply_dedup``
+# / ``from adapter`` import fails when collected from plugins/.../tests, where the line dir is
+# not on sys.path. Register each under its import name before the imports below resolve it.
+_LINE_DIR = Path(__file__).resolve().parents[1]
+for _name, _fname in (("reply_dedup", "reply_dedup.py"), ("adapter", "adapter.py")):
+    _spec = importlib.util.spec_from_file_location(_name, _LINE_DIR / _fname)
+    _mod = importlib.util.module_from_spec(_spec)
+    sys.modules[_name] = _mod
+    _spec.loader.exec_module(_mod)
 
 from reply_dedup import ReplyDeduplicator, normalize_reply_text, signature
 from adapter import LineAdapter, MessageEvent, SendResult
