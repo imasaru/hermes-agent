@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 import sys
 import tempfile
 import time
+import traceback
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -50,6 +51,10 @@ from gateway.platforms.base import (
 from gateway.platforms.helpers import MessageDeduplicator, cancel_task
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.config import Platform
+try:  # packaged (production) context uses relative import; standalone import (tests) uses absolute
+    from .reply_dedup import ReplyDeduplicator, signature
+except ImportError:  # pragma: no cover - test-only import path
+    from reply_dedup import ReplyDeduplicator, signature
 
 logger = logging.getLogger(__name__)
 
@@ -1572,6 +1577,24 @@ class LineAdapter(BasePlatformAdapter):
     ) -> SendResult:
         if not self._client:
             return SendResult(success=False, error="LINE adapter not connected")
+        # Replay guard: block re-sending a reply the model already produced for this chat.
+        # Fires on context-compression re-anchor bursts where the model replays OLD digest
+        # replies in the same second. Skips interim/system sends.
+        if not _is_interim_send(content, metadata):
+            dedup = getattr(self, "_reply_dedup", None)
+            if dedup is None:
+                store = getattr(self, "_session_store", None)
+                if store is not None:
+                    try:
+                        dedup = ReplyDeduplicator()
+                        self._reply_dedup = dedup
+                    except Exception:
+                        dedup = None
+            if dedup is not None:
+                reason = await self._replay_guard(chat_id, content, dedup)
+                if reason:
+                    logger.info("LINE: send blocked — %s (chat=%s)", reason, chat_id)
+                    return SendResult(success=False, error=reason)
         # A PENDING postback button caches the response for the tap — except interim /
         # system sends (progress heartbeats, busy-acks), which must land as visible
         # bubbles. Interim detection is purpose-first: the gateway marks every mid-turn
@@ -1593,7 +1616,61 @@ class LineAdapter(BasePlatformAdapter):
         # System busy-acks (interrupting / queued / steered) and progress heartbeats
         # bypass the postback cache and route directly to LINE so they reach the user
         # as visible bubbles. Source: PR #18153, #106446.
-        return await self._send_text_chunks(chat_id, content, force_push=False, reply_to=reply_to)
+        result = await self._send_text_chunks(chat_id, content, force_push=False, reply_to=reply_to)
+        # Record delivery so a re-anchored regeneration replaying this same reply is blocked.
+        if getattr(result, "success", False):
+            try:
+                dedup = getattr(self, "_reply_dedup", None)
+                if dedup is not None:
+                    dedup.mark_delivered(chat_id, content)
+            except Exception:
+                logger.debug("LINE: mark_delivered error (non-fatal): %s", traceback.format_exc())
+        return result
+
+    async def _assistant_signatures_for_chat(self, chat_id: str):
+        """Return SHA-1 signatures of assistant messages already in this chat's transcript.
+
+        Best-effort: never raises. A failure returns ``[]`` so the replay guard degrades to
+        "allow" rather than dropping a legitimate reply.
+        """
+        store = getattr(self, "_session_store", None)
+        if store is None:
+            return []
+        try:
+            from gateway.session import SessionSource
+            source = SessionSource(
+                platform=Platform("line"),
+                chat_id=chat_id,
+                chat_type="group",
+                user_id="",
+                chat_name=chat_id,
+            )
+            session_id = getattr(store.get_or_create_session(source), "session_id", None)
+            if not session_id:
+                return []
+            transcript = await store.load_transcript(session_id)
+            sigs = []
+            for msg in transcript or []:
+                if isinstance(msg, dict) and msg.get("role") == "assistant" and msg.get("text"):
+                    sigs.append(signature(msg["text"]))
+            return sigs
+        except Exception:
+            logger.debug("LINE: replay-guard transcript load failed (non-fatal): %s", traceback.format_exc())
+            return []
+
+    async def _replay_guard(self, chat_id: str, content: str, dedup: ReplyDeduplicator):
+        """Return an error reason if ``content`` must not be sent, else ``None``.
+
+        Combines the two guards: the in-memory delivered-marker (catches a reply re-sent
+        within a re-anchored burst) and the session transcript (catches the model
+        regenerating an old digest reply). Normalization is handled inside the component.
+        """
+        sigs = await self._assistant_signatures_for_chat(chat_id)
+        if not dedup.should_send(chat_id, content, existing_assistant_signatures=sigs or None):
+            if dedup.is_delivered(chat_id, content):
+                return "repeated reply (already delivered this session)"
+            return "replayed digest reply (matches an existing assistant message)"
+        return None
 
     async def _send_text_chunks(
         self, chat_id: str, content: str, *, force_push: bool, reply_to: Optional[str] = None,
