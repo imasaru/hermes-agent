@@ -118,12 +118,56 @@ async def test_native_codec_closed_metadata_contract_and_reply_expected(tmp_path
                     snapshot_native(runner, replace(event, **{name: bad}))
     finally:
         authority.db.close()
-    # Closed producer matrix: no other adapter stamps MessageEvent.metadata on ordinary inbound,
-    # so the WhatsApp keys above are the whole contract. A new producer must extend it here.
+    # Closed producer matrix: WhatsApp + LINE stamp MessageEvent.metadata on ordinary inbound.
+    # WhatsApp keys stay strict; LINE keys are whitelisted in _native_metadata. A new producer must extend it here.
     producers = set()
     for path in [*REPO.glob('gateway/platforms/**/*.py'), *REPO.glob('plugins/platforms/**/*.py')]:
         for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
             if (isinstance(node, ast.Call) and getattr(node.func, 'id', getattr(node.func, 'attr', '')) == 'MessageEvent'
                     and any(k.arg == 'metadata' for k in node.keywords)):
                 producers.add(path.relative_to(REPO).as_posix())
-    assert producers == {'plugins/platforms/whatsapp/adapter.py'}, producers
+    assert producers == {'plugins/platforms/whatsapp/adapter.py', 'plugins/platforms/line/adapter.py'}, producers
+
+def test_line_group_metadata_survives_native_codec():
+    """LINE stamps is_mentioned / keyword_matched / line_group_addressed; admission must keep them,
+    not refuse with invalid_params (metadata) as WhatsApp-only contract did after v0.23."""
+    from gateway.session import SessionSource
+    from gateway.session_envelope import _native_metadata
+    src = SessionSource(
+        platform=Platform("line"),
+        chat_id="Cda21e34dab4864a953048bbf8c687a90",
+        user_id="Ue44ddc8332f61a1b675b975bd6a0738a",
+        chat_type="group",
+        user_name="Evan",
+    )
+    event = MessageEvent(
+        text="digest hello",
+        source=src,
+        message_id="639945562493813044",
+        metadata={
+            "is_mentioned": False,
+            "keyword_matched": True,
+            "line_group_addressed": True,
+            "extra_unknown": "drop-me",
+        },
+    )
+    assert _native_metadata(event) == {
+        "is_mentioned": False,
+        "keyword_matched": True,
+        "line_group_addressed": True,
+    }
+    # Malformed LINE metadata must not refuse either (drop bad values).
+    bad = MessageEvent(text="x", source=src, message_id="m2", metadata={"is_mentioned": "yes", "bogus": 1})
+    assert _native_metadata(bad) == {}
+
+
+def test_non_whatsapp_unknown_metadata_is_dropped_not_refused():
+    """Slack/etc. metadata must not refuse native admission; drop instead of invalid_params."""
+    from gateway.session import SessionSource
+    from gateway.session_envelope import _native_metadata
+    src = SessionSource(platform=Platform.SLACK, chat_id="C1", user_id="U1", chat_type="channel")
+    event = MessageEvent(text="hi", source=src, message_id="m1", metadata={"slack_ts": "1.2"})
+    assert _native_metadata(event) == {}
+    # Non-dict metadata still refuses.
+    event2 = MessageEvent(text="hi", source=src, message_id="m2", metadata=["not", "a", "dict"])
+    assert _native_metadata(event2) is None
