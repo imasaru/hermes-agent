@@ -27,11 +27,9 @@ _EVENT_FIELDS = (
 # ``reply_anchor_override`` = '' is Telegram topic transfer's "do not quote the root DM" (#139136).
 _CONTEXT_FIELDS = ('auto_skill', 'channel_prompt', 'channel_context', 'reply_expected', 'reply_anchor_override',
                    'edit_revision')
-# Closed WhatsApp metadata contract: only Baileys keys cross WhatsApp native admission;
-# any other WhatsApp key refuses. LINE keeps its three adapter keys; other platforms drop
-# metadata instead of refusing (avoids invalid_params on LINE group ingress after v0.23).
+# Closed metadata contract: only the keys the Baileys adapter stamps on ordinary inbound
+# (``WhatsAppAdapter._build_message_event``) cross native admission; any other key refuses.
 _WHATSAPP_METADATA = frozenset({'whatsapp_native_type', 'whatsapp_native', 'whatsapp_from_owner'})
-_LINE_METADATA = frozenset({'is_mentioned', 'keyword_matched', 'line_group_addressed'})
 # Top-level ``nativeMetadata`` keys the bridge emits (scripts/whatsapp-bridge/bridge_helpers.js).
 _WHATSAPP_NATIVE_KEYS = frozenset({'video', 'audio', 'sticker', 'location', 'contact', 'contacts',
                                    'reaction', 'poll', 'pollUpdate'})
@@ -41,48 +39,27 @@ _MEDIA_FIELDS = ('media_urls', 'media_types', 'media_text_inlined', 'media_filen
 
 def _native_metadata(event):
     """JSON projection of the adapter metadata a native replay keeps; ``None`` refuses the event.
-    An oversized ``whatsapp_native`` (vCards with photos) is dropped, never refused.
-    LINE keeps its three adapter keys (unknown LINE keys are dropped). Other non-WhatsApp
-    platforms drop metadata entirely instead of refusing with invalid_params."""
+    An oversized ``whatsapp_native`` (vCards with photos) is dropped, never refused."""
     metadata = event.metadata
     if not metadata:
         return {}
-    if not isinstance(metadata, dict):
+    if (not isinstance(metadata, dict) or event.source.platform.value != 'whatsapp'
+            or not set(metadata) <= _WHATSAPP_METADATA):
         return None
-    platform = getattr(getattr(event.source, 'platform', None), 'value', None)
-    if platform == 'whatsapp':
-        if not set(metadata) <= _WHATSAPP_METADATA:
+    kind, native = metadata.get('whatsapp_native_type'), metadata.get('whatsapp_native')
+    if (kind is not None and not (isinstance(kind, str) and 0 < len(kind) <= 64)
+            or metadata.get('whatsapp_from_owner') not in (None, True)
+            or native is not None and not (isinstance(native, dict) and set(native) <= _WHATSAPP_NATIVE_KEYS)):
+        return None
+    projected = {key: metadata[key] for key in ('whatsapp_native_type', 'whatsapp_from_owner') if key in metadata}
+    if native is not None:
+        try:
+            encoded = json.dumps(native, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError):
             return None
-        kind, native = metadata.get('whatsapp_native_type'), metadata.get('whatsapp_native')
-        if (kind is not None and not (isinstance(kind, str) and 0 < len(kind) <= 64)
-                or metadata.get('whatsapp_from_owner') not in (None, True)
-                or native is not None and not (isinstance(native, dict) and set(native) <= _WHATSAPP_NATIVE_KEYS)):
-            return None
-        projected = {key: metadata[key] for key in ('whatsapp_native_type', 'whatsapp_from_owner') if key in metadata}
-        if native is not None:
-            try:
-                encoded = json.dumps(native, ensure_ascii=False, allow_nan=False)
-            except (TypeError, ValueError):
-                return None
-            if len(encoded.encode()) <= _WHATSAPP_NATIVE_MAX_BYTES:
-                projected['whatsapp_native'] = json.loads(encoded)
-        return projected
-    if platform == 'line':
-        projected = {}
-        for key in _LINE_METADATA:
-            if key not in metadata:
-                continue
-            value = metadata[key]
-            if key in ('is_mentioned', 'line_group_addressed'):
-                if type(value) is bool:
-                    projected[key] = value
-            elif key == 'keyword_matched':
-                # Adapter may stamp a bool match flag or the matched keyword string.
-                if value is None or isinstance(value, (bool, str)):
-                    projected[key] = value
-        return projected
-    # Non-WhatsApp / non-LINE: drop metadata rather than refuse admission.
-    return {}
+        if len(encoded.encode()) <= _WHATSAPP_NATIVE_MAX_BYTES:
+            projected['whatsapp_native'] = json.loads(encoded)
+    return projected
 
 
 def _adapter_event(event, **changes):

@@ -593,8 +593,10 @@ class TestLineGroupSessions:
         }
         asyncio.run(adapter._handle_message_event(addressed))
         event = adapter.handle_message.await_args.args[0]
-        assert event.metadata["keyword_matched"] is True
-        assert event.metadata["line_group_addressed"] is True
+        # Keyword addressing still dispatches and opens the continuation window.
+        # Mention flags are no longer stamped on MessageEvent.metadata (stock envelope).
+        assert not (event.metadata or {})
+        assert event.reply_expected is True
         adapter._client.mark_read.assert_awaited()
         follow = {
             "type": "message", "replyToken": "t2",

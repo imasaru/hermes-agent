@@ -119,7 +119,7 @@ class TestReplyExpectedFromAdapter:
         asyncio.run(_deliver(ad, _group_event("dinner at 7")))
         ad.handle_message.assert_awaited_once()
         assert _event(ad).reply_expected is False
-        assert _event(ad).metadata["line_group_addressed"] is False
+        assert not (_event(ad).metadata or {})
 
     def test_mention_group_is_true(self, monkeypatch, tmp_path):
         """Native @mention (mentionees isSelf): the bot was addressed."""
@@ -130,7 +130,7 @@ class TestReplyExpectedFromAdapter:
         asyncio.run(_deliver(ad, event))
         ad.handle_message.assert_awaited_once()
         assert _event(ad).reply_expected is True
-        assert _event(ad).metadata["is_mentioned"] is True
+        assert not (_event(ad).metadata or {})
 
     def test_keyword_group_is_true(self, monkeypatch, tmp_path):
         """Wake-word match addresses the bot -> reply_expected True."""

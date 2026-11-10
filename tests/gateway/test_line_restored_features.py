@@ -535,7 +535,8 @@ class TestSoftGate:
         asyncio.run(_deliver(ad, _group_event("dinner at 7")))
         ad.handle_message.assert_awaited_once()
         event = ad.handle_message.await_args.args[0]
-        assert event.metadata["line_group_addressed"] is False
+        assert event.reply_expected is False
+        assert not (event.metadata or {})
 
     def test_hard_gate_observes_unaddressed_group(self, monkeypatch, tmp_path):
         ad = _adapter(monkeypatch, tmp_path)
@@ -790,8 +791,9 @@ class TestUnfenceAndHelpers:
         event["message"]["mention"] = {"mentionees": [{"isSelf": True, "userId": "Ubot"}]}
         asyncio.run(_deliver(ad, event))
         ad.handle_message.assert_awaited_once()
-        assert ad.handle_message.await_args.args[0].metadata["is_mentioned"] is True
-        assert ad.handle_message.await_args.args[0].metadata["line_group_addressed"] is True
+        ev = ad.handle_message.await_args.args[0]
+        assert ev.reply_expected is True
+        assert not (ev.metadata or {})
 
     def test_webhook_destination_fills_bot_user_id(self, monkeypatch, tmp_path):
         ad = _adapter(monkeypatch, tmp_path)

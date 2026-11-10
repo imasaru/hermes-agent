@@ -1485,9 +1485,6 @@ class LineAdapter(BasePlatformAdapter):
             chat_id=chat_id, chat_type=chat_type, user_id=user_id,
             user_name=display_name, chat_name=chat_name or chat_id,
             message_id=message_id)
-        is_group = chat_type == "group"
-        is_mentioned = self._message_mentions_bot(msg, text) if is_group else True
-        kw_match = self._message_matches_mention_patterns(text) if is_group else False
         if display_name:
             ts_suffix = f" | {self._format_line_timestamp(event.get('timestamp'))}"
             if ts_suffix == " | ":
@@ -1499,12 +1496,7 @@ class LineAdapter(BasePlatformAdapter):
             await self.handle_message(MessageEvent(
                 text=text, message_type=_LINE_MESSAGE_TYPES.get(msg_type, MessageType.TEXT), source=source_obj,
                 raw_message=event, message_id=message_id, media_urls=media_urls, media_types=media_types,
-                reply_expected=reply_expected,
-                metadata={
-                    "is_mentioned": is_mentioned,
-                    "keyword_matched": kw_match,
-                    "line_group_addressed": addressed if is_group else True,
-                }))
+                reply_expected=reply_expected))
         finally:
             _CURRENT_LINE_MESSAGE_ID.reset(_ctx_token)
 
