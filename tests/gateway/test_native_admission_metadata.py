@@ -148,10 +148,50 @@ def test_line_adapter_event_admits_under_stock_envelope():
     )
     assert not (event.metadata or {})
     assert _native_metadata(event) == {}
-    # Accidental stamp of the old fork keys still refuses under stock envelope.
-    # That is why the adapter must not set them.
+    # Accidental stamp of the old fork keys is dropped, not refused, so a
+    # stray metadata dict cannot block the turn (same fallback as Zulip).
     stamped = MessageEvent(
         text="digest hello", source=src, message_id="m2",
         metadata={"is_mentioned": True, "keyword_matched": False, "line_group_addressed": True},
     )
-    assert _native_metadata(stamped) is None
+    assert _native_metadata(stamped) == {}
+
+def test_zulip_routing_metadata_is_dropped_not_refused():
+    """Zulip inbound stamps routing keys on MessageEvent.metadata. Native admission
+    must drop them (empty envelope metadata) instead of refusing with invalid_params.
+    WhatsApp's closed contract is unchanged (see test_native_codec_closed_metadata_contract)."""
+    from gateway.session import SessionSource
+    from gateway.session_envelope import _native_metadata
+    try:
+        platform = Platform("zulip")
+    except ValueError:
+        # Zulip is a profile plugin, not a bundled platform, so the enum has no member here.
+        platform = Platform._add_pseudo_member("zulip")
+    src = SessionSource(
+        platform=platform,
+        chat_id="67",
+        user_id="evan@example.com",
+        chat_type="thread",
+        user_name="Evan Muir",
+        thread_id="drive-import",
+    )
+    event = MessageEvent(
+        text="Could you tell me more about the skipped files?",
+        source=src,
+        message_id="43818",
+        metadata={
+            "topic": "drive import",
+            "stream_id": 67,
+            "addressed": True,
+            "conversation_turn": 3,
+            "session_gap_seconds": 315.0,
+            "topic_changed": False,
+            "zulip_auto_reply": True,
+        },
+    )
+    assert _native_metadata(event) == {}
+    # The live event still carries the adapter keys for the current turn.
+    assert event.metadata["topic"] == "drive import"
+    assert event.metadata["stream_id"] == 67
+    assert event.metadata["addressed"] is True
+    assert event.metadata["zulip_auto_reply"] is True

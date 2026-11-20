@@ -27,8 +27,9 @@ _EVENT_FIELDS = (
 # ``reply_anchor_override`` = '' is Telegram topic transfer's "do not quote the root DM" (#139136).
 _CONTEXT_FIELDS = ('auto_skill', 'channel_prompt', 'channel_context', 'reply_expected', 'reply_anchor_override',
                    'edit_revision')
-# Closed metadata contract: only the keys the Baileys adapter stamps on ordinary inbound
-# (``WhatsAppAdapter._build_message_event``) cross native admission; any other key refuses.
+# Closed WhatsApp metadata contract: only Baileys keys cross WhatsApp native admission;
+# any other WhatsApp key refuses. Other platforms drop metadata instead of refusing
+# (avoids invalid_params on Zulip and similar ingress that stamps routing keys).
 _WHATSAPP_METADATA = frozenset({'whatsapp_native_type', 'whatsapp_native', 'whatsapp_from_owner'})
 # Top-level ``nativeMetadata`` keys the bridge emits (scripts/whatsapp-bridge/bridge_helpers.js).
 _WHATSAPP_NATIVE_KEYS = frozenset({'video', 'audio', 'sticker', 'location', 'contact', 'contacts',
@@ -39,12 +40,17 @@ _MEDIA_FIELDS = ('media_urls', 'media_types', 'media_text_inlined', 'media_filen
 
 def _native_metadata(event):
     """JSON projection of the adapter metadata a native replay keeps; ``None`` refuses the event.
-    An oversized ``whatsapp_native`` (vCards with photos) is dropped, never refused."""
+    An oversized ``whatsapp_native`` (vCards with photos) is dropped, never refused.
+    Non-WhatsApp platforms drop metadata entirely instead of refusing with invalid_params."""
     metadata = event.metadata
     if not metadata:
         return {}
-    if (not isinstance(metadata, dict) or event.source.platform.value != 'whatsapp'
-            or not set(metadata) <= _WHATSAPP_METADATA):
+    if not isinstance(metadata, dict):
+        return None
+    platform = getattr(getattr(event.source, 'platform', None), 'value', None)
+    if platform != 'whatsapp':
+        return {}
+    if not set(metadata) <= _WHATSAPP_METADATA:
         return None
     kind, native = metadata.get('whatsapp_native_type'), metadata.get('whatsapp_native')
     if (kind is not None and not (isinstance(kind, str) and 0 < len(kind) <= 64)
