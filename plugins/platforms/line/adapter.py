@@ -42,10 +42,10 @@ from urllib.parse import quote as _urlquote
 
 from agent.i18n import t
 from gateway.platforms._shared import (
-    get_scoped_secret as _get_scoped_secret, seed_extra_from_env as _seed_extra_from_env, send_error
+    get_scoped_secret as _get_scoped_secret, secrets_match, seed_extra_from_env as _seed_extra_from_env, send_error
 )
 from gateway.platforms.base import (
-    gateway_trust_env, BasePlatformAdapter, SendResult,
+    gateway_trust_env, BasePlatformAdapter, SendResult, describe_proxy_error, env_proxy_for_redaction,
     cache_audio_from_bytes_async, cache_document_from_bytes_async, cache_image_from_bytes_async,
     cache_video_from_bytes_async,
 )
@@ -183,8 +183,7 @@ def verify_line_signature(body: bytes, signature: str, channel_secret: str) -> b
         expected = base64.b64encode(digest).decode("utf-8")
     except Exception:
         return False
-    # Bytes: compare_digest raises TypeError on non-ASCII str, and the header is raw.
-    return hmac.compare_digest(expected.encode(), signature.encode())
+    return secrets_match(signature, expected)
 
 
 class State(enum.Enum):
@@ -199,6 +198,7 @@ class State(enum.Enum):
 @dataclass
 class _CacheEntry:
     state: State
+    chat_id: str
     payload: Any = None
     chat_id: str = ""
     created_at: float = field(default_factory=time.time)
@@ -1511,6 +1511,10 @@ class LineAdapter(BasePlatformAdapter):
             return
         request_id = parsed.get("request_id", "") if parsed.get("action") == "show_response" else ""
         entry = self._cache.get(request_id) if request_id else None
+        if entry is not None and entry.chat_id != chat_id:
+            # A request id is a routing handle, not a capability: another chat
+            # holding it gets the same answer as for an unknown id (SECURITY.md §2.6).
+            entry = None
         if not self._client or not reply_token:
             return
         if entry is None:
@@ -2095,15 +2099,18 @@ class LineAdapter(BasePlatformAdapter):
                     sent_id = str(pushed_id)
                     self._remember_bot_message(sent_id)
             except Exception as exc:
+                # Upstream v0.23.4: the text may echo the proxy URL, so redact before logging/returning.
+                shown = describe_proxy_error(exc, env_proxy_for_redaction(LINE_PUSH_URL, trust_env=gateway_trust_env())) or str(exc)
                 if i > 0:
-                    logger.warning("LINE: push for follow-up batch failed: %s", exc)
-                    return SendResult(success=False, error=str(exc))
+                    logger.warning("LINE: push for follow-up batch failed: %s", shown)
+                    return SendResult(success=False, error=shown)
                 if text:
-                    logger.error("LINE: push send failed: %s", exc)
+                    logger.error("LINE: push send failed: %s", shown)
+                # Fork: Beeper fallback on push failure (429 etc.).
                 fallback = await self._try_beeper_fallback(chat_id, messages, exc)
                 if fallback is not None:
                     return fallback
-                return SendResult(success=False, error=str(exc))
+                return SendResult(success=False, error=shown)
         # Record bot send time for reply-to-bot timestamp detection (layer 5)
         self._note_bot_sent(chat_id)
         return SendResult(success=True, message_id=sent_id)
@@ -2166,8 +2173,8 @@ async def _standalone_send(
         sent_id = await _LineClient(token).push(chat_id, messages)
         _log_send("push", chat_id, messages, "proactive")
         return {"success": True, "message_id": sent_id}
-    except Exception as exc:
-        return send_error(str(exc))
+    except Exception as exc:  # the text may echo the proxy URL: it reaches the model
+        return send_error(describe_proxy_error(exc, env_proxy_for_redaction(LINE_PUSH_URL, trust_env=gateway_trust_env())) or str(exc))
 
 
 _SETUP_PROMPTS = (  # (env var, prompt, masked)
