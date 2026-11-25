@@ -286,16 +286,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             await self._record_room_silence_decision(
                 session_key, agent_result, _intentional_silence,
                 display_kind=prepared.persist_user_display_kind, reply_expected=event.reply_expected)
-            _delivered = await self._deliver_turn_response_then_limit_offer(
+            return await self._deliver_turn_response_then_limit_offer(
                 event, source, session_entry, session_key, run_generation,
                 agent_result, agent_messages, response, _footer_line, _intentional_silence,
             )
-            # The reply is out; schedule a soft-threshold idle precompress for when this session
-            # goes quiet. Fire-and-forget — the timer never awaits the compression from the turn.
-            self._idle_precompress_schedule(
-                _quick_key, source, session_entry, run_generation=run_generation, event=event,
-            )
-            return _delivered
 
         except Exception as e:
             return await self._hmwa_agent_error_reply(e, event, source, session_entry, session_key, prepared)
